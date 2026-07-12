@@ -1,0 +1,4 @@
+#!/bin/bash
+DIR="/Users/anirudh/AniTrades/StockAdvisorBot"
+cd "$DIR" || exit 1
+exec "$DIR/venv/bin/python" -m app.main

@@ -1,0 +1,6 @@
+PySide6
+yfinance
+pandas
+numpy
+pyobjc-framework-Vision
+pyobjc-framework-Quartz
