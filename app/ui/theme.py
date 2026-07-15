@@ -30,6 +30,43 @@ ACCENT = GREEN
 BUY = GREEN
 SELL = RED
 
+# ---- Chart indicator palette ----------------------------------------------
+# One hue per indicator/series, chosen to stay distinct and legible on the
+# near-black chart background. Centralized here (rather than scattered as
+# per-file constants) so the Charts tab and Screener preview stay consistent
+# and new indicators pull from one source of truth.
+INDICATOR_COLORS = {
+    "sma": "#60a5fa",            # blue
+    "ema": "#f59e0b",            # amber
+    "wma": "#f97316",            # orange
+    "vwap": "#22d3ee",           # cyan
+    "bollinger": "#a855f7",      # purple
+    "keltner": "#ec4899",        # pink
+    "donchian": "#14b8a6",       # teal
+    "ichimoku_tenkan": "#3b82f6",
+    "ichimoku_kijun": "#ef4444",
+    "ichimoku_cloud": "#8b5cf6",
+    "rsi": "#22c55e",
+    "macd": "#3b82f6",
+    "macd_signal": "#f59e0b",
+    "macd_hist": "#8b93a3",
+    "atr": "#eab308",
+    "adx": "#a855f7",
+    "cci": "#06b6d4",
+    "williams_r": "#f472b6",
+    "stoch_k": "#3b82f6",
+    "stoch_d": "#f59e0b",
+    "obv": "#60a5fa",
+    "custom": "#84cc16",         # default for user-defined indicators
+}
+
+# Distinct-hue cycle for series that need several colors at once (e.g. a
+# handful of moving averages toggled together). Assigned round-robin.
+INDICATOR_CYCLE = [
+    "#60a5fa", "#f59e0b", "#a855f7", "#22d3ee", "#ec4899",
+    "#14b8a6", "#84cc16", "#f472b6", "#eab308", "#8b5cf6",
+]
+
 
 def _build_stylesheet() -> str:
     return f"""

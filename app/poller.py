@@ -9,16 +9,32 @@ polling cadence.
 
 import datetime
 import threading
+import time
 from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import QThread, Signal
 
-from app.data import fetch_quote
+from app.data import QuoteData, fetch_quote
 from app.notifier import send_macos_notification
 from app.storage import load_state, save_state, watchlist_symbols
-from app.strategies import STRATEGY_LABELS, run_all_strategies
+from app.strategies import (
+    MOVING_AVERAGE,
+    STRATEGY_LABELS,
+    moving_average_crossover,
+    run_all_strategies,
+)
 
 EASTERN = ZoneInfo("America/New_York")
+
+# Market-wide crossover sweep runs at most this often, independent of the
+# (usually shorter) watchlist poll cadence: the screener bar cache is trusted
+# for ~15 min, so scanning more frequently only re-computes identical states.
+UNIVERSE_SCAN_INTERVAL_SECONDS = 15 * 60
+# A volatile open can flip hundreds of stocks at once; send at most this many
+# individual notifications per sweep and fold the rest into one summary, so the
+# market-wide scan can never turn into a notification flood. Every transition is
+# still recorded in the Alerts tab regardless.
+UNIVERSE_NOTIFY_CAP = 12
 
 
 def is_market_hours(now: datetime.datetime | None = None) -> bool:
@@ -69,11 +85,12 @@ class PollerThread(QThread):
             return
 
         symbols = sorted({h["symbol"] for h in state["holdings"]} | set(watchlist_symbols(state)))
-        if not symbols:
+        if not symbols and not settings.get("scan_universe"):
             self.status_message.emit("No symbols in portfolio or watchlist")
             return
 
-        self.status_message.emit(f"Checking {len(symbols)} symbol(s)...")
+        if symbols:
+            self.status_message.emit(f"Checking {len(symbols)} symbol(s)...")
 
         for symbol in symbols:
             quote = fetch_quote(symbol)
@@ -103,6 +120,91 @@ class PollerThread(QThread):
                         message=reading.message,
                     )
 
+        # Market-wide crossover sweep (opt-in), reusing the watchlist's already
+        # updated state dict so a watched symbol isn't alerted twice this cycle.
+        if settings.get("scan_universe"):
+            self._poll_universe(state, settings)
+
         save_state(state)
         self.status_message.emit("Last checked: " + datetime.datetime.now().strftime("%H:%M:%S"))
         self.poll_completed.emit()
+
+    def _poll_universe(self, state: dict, settings: dict):
+        """Sweep the whole US market for the trend crossover, off the screener's
+        cached universe bars. First time a symbol is seen its trend is recorded
+        silently (no alert), so enabling this never dumps thousands of alerts;
+        after that, only genuine crossovers notify. Notifications are capped per
+        sweep (see UNIVERSE_NOTIFY_CAP); every crossover still lands in Alerts."""
+        now = time.time()
+        last = state.get("last_universe_scan_ts", 0) or 0
+        if now - last < UNIVERSE_SCAN_INTERVAL_SECONDS:
+            return
+
+        from app.screener import scanner  # lazy: pulls pandas/yfinance stack
+
+        last_state = state["last_strategy_state"]
+        buys: list[dict] = []
+        sells: list[dict] = []
+        checked = 0
+        self.status_message.emit("Scanning the whole market for crossovers…")
+
+        try:
+            stream = scanner.stream_universe_bars(cancel_cb=self._stop_event.is_set)
+            for identity, bars in stream:
+                symbol = identity["symbol"]
+                quote = QuoteData(symbol=symbol, price=None, history=bars,
+                                  target_mean_price=None, recommendation_key=None)
+                reading = moving_average_crossover(quote, settings)
+                if reading is None:
+                    continue
+                checked += 1
+                key = f"{symbol}:{MOVING_AVERAGE}"
+                previous = last_state.get(key)
+                last_state[key] = reading.state
+
+                # Seed silently on first sight; only alert on a real transition.
+                if previous is None or reading.state == previous or not reading.action:
+                    continue
+
+                alert = {
+                    "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+                    "symbol": symbol,
+                    "strategy": MOVING_AVERAGE,
+                    "strategy_label": STRATEGY_LABELS[MOVING_AVERAGE],
+                    "action": reading.action,
+                    "message": reading.message + "  ·  market-wide scan",
+                    "scope": "market",
+                }
+                state["alert_history"].insert(0, alert)
+                (buys if reading.action == "BUY" else sells).append(alert)
+                self.alert_triggered.emit(alert)
+        except scanner.ScanCancelled:
+            return  # app quitting mid-sweep; state saved by the caller
+        except Exception as exc:  # noqa: BLE001 - one bad sweep can't kill polling
+            self.status_message.emit(f"Market scan error: {exc}")
+            return
+
+        state["alert_history"] = state["alert_history"][:500]
+        state["last_universe_scan_ts"] = now
+        self._notify_universe(buys, sells)
+        self.status_message.emit(
+            f"Market scan: {len(buys)} buy / {len(sells)} sell across {checked:,} stocks")
+
+    def _notify_universe(self, buys: list[dict], sells: list[dict]):
+        """Send up to UNIVERSE_NOTIFY_CAP individual alerts, then one summary for
+        the overflow, so a market-wide flip can't flood Notification Center."""
+        alerts = buys + sells
+        for alert in alerts[:UNIVERSE_NOTIFY_CAP]:
+            send_macos_notification(
+                title=f"{alert['action']}: {alert['symbol']} (market)",
+                subtitle=STRATEGY_LABELS[MOVING_AVERAGE],
+                message=alert["message"],
+            )
+        overflow = len(alerts) - UNIVERSE_NOTIFY_CAP
+        if overflow > 0:
+            send_macos_notification(
+                title=f"+{overflow} more market crossovers",
+                subtitle="Trend crossover · market-wide",
+                message=f"{len(buys)} buy / {len(sells)} sell signals this sweep — "
+                        "see the Alerts tab for the full list.",
+            )

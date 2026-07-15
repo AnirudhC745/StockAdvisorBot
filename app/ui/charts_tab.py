@@ -15,7 +15,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.chart_data import DEFAULT_TIMEFRAME, TIMEFRAME_ORDER, TIMEFRAMES, fetch_bars, fetch_key_stats
+from app.chart_data import (
+    DEFAULT_TIMEFRAME,
+    TIMEFRAME_ORDER,
+    TIMEFRAMES,
+    fetch_bars,
+    fetch_detail_bars,
+    fetch_key_stats,
+)
 from app.storage import load_state, watchlist_symbols
 from app.ui import theme
 from app.ui.compare_widget import CompareWidget
@@ -38,6 +45,14 @@ class ChartRefreshThread(QThread):
     bars_failed = Signal(str, str)
     stats_ready = Signal(str, object)
 
+    _GRID_TIMEOUT = 45.0
+    # Day-trading cadence: a single open symbol on an intraday timeframe is
+    # cheap enough to poll every few seconds without hammering yfinance.
+    _DETAIL_LIVE_TIMEOUT = 3.0
+    # get_info() is the expensive call (full quote summary scrape) -- fetch it
+    # much less often than bars while polling fast, to keep rate-limit risk low.
+    _DETAIL_STATS_EVERY = 5
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._stop_event = threading.Event()
@@ -49,6 +64,9 @@ class ChartRefreshThread(QThread):
         self._grid_timeframe = DEFAULT_TIMEFRAME
         self._detail_symbol = None
         self._detail_timeframe = DEFAULT_TIMEFRAME
+        self._detail_live = True
+        self._stats_generation = -1
+        self._stats_due = 0
         # Bumped on every configure_* call so an in-flight cycle (blocked on
         # network I/O under a stale snapshot) can notice it's been superseded
         # by a navigation change and stop emitting before it lands in the
@@ -86,6 +104,21 @@ class ChartRefreshThread(QThread):
         self._stop_event.set()
         self._wake_event.set()
 
+    def set_detail_live(self, enabled: bool):
+        """Toggle fast auto-refresh for the open detail chart (day-trading
+        mode). When off, the detail view only updates on explicit actions
+        (opening a symbol, changing timeframe) rather than on a timer."""
+        with self._lock:
+            self._detail_live = enabled
+        self.check_now()
+
+    def _next_timeout(self):
+        with self._lock:
+            if (self._mode == "detail" and self._detail_live
+                    and TIMEFRAMES.get(self._detail_timeframe, {}).get("kind") == "intraday"):
+                return self._DETAIL_LIVE_TIMEOUT
+            return self._GRID_TIMEOUT
+
     def run(self):
         while not self._stop_event.is_set():
             if self._running_event.is_set():
@@ -93,7 +126,7 @@ class ChartRefreshThread(QThread):
                     self._run_cycle()
                 except Exception:  # noqa: BLE001 - keep the refresh loop alive
                     pass
-            self._wake_event.wait(timeout=45)
+            self._wake_event.wait(timeout=self._next_timeout())
             self._wake_event.clear()
 
     def _run_cycle(self):
@@ -123,7 +156,9 @@ class ChartRefreshThread(QThread):
                     self.bars_ready.emit(symbol, bars)
         elif mode == "detail" and detail_symbol:
             try:
-                bars = fetch_bars(detail_symbol, detail_timeframe)
+                # Warm-up history + display window, so long-lookback indicators
+                # (SMA200, …) are complete over the framed range.
+                bars = fetch_detail_bars(detail_symbol, detail_timeframe)
             except Exception as exc:  # noqa: BLE001
                 bars = None
                 error = str(exc)
@@ -137,14 +172,25 @@ class ChartRefreshThread(QThread):
             else:
                 self.bars_ready.emit(detail_symbol, bars)
 
-            try:
-                stats = fetch_key_stats(detail_symbol)
-            except Exception:  # noqa: BLE001
-                stats = None
+            # Bars refresh every fast cycle for the live price feel; key stats
+            # (get_info(), a much heavier scrape) refresh far less often -- always
+            # on the first cycle after opening/switching, then periodically.
+            with self._lock:
+                if generation != self._stats_generation:
+                    self._stats_generation = generation
+                    self._stats_due = 0
+                self._stats_due += 1
+                fetch_stats_now = self._stats_due == 1 or self._stats_due % self._DETAIL_STATS_EVERY == 0
 
-            if self._current_generation() != generation:
-                return
-            self.stats_ready.emit(detail_symbol, stats)
+            if fetch_stats_now:
+                try:
+                    stats = fetch_key_stats(detail_symbol)
+                except Exception:  # noqa: BLE001
+                    stats = None
+
+                if self._current_generation() != generation:
+                    return
+                self.stats_ready.emit(detail_symbol, stats)
 
 
 class ChartsTab(QWidget):
@@ -183,6 +229,7 @@ class ChartsTab(QWidget):
         self.detail_chart.backRequested.connect(self._on_back_requested)
         self.detail_chart.chartTypeChanged.connect(self._on_detail_chart_type_changed)
         self.detail_chart.timeframeChanged.connect(self._on_detail_timeframe_changed)
+        self.detail_chart.liveToggled.connect(self._refresh_thread.set_detail_live)
         self.compare_page = CompareWidget()
         self.compare_page.backRequested.connect(self._on_back_requested)
         self.stack.addWidget(self.grid_page)     # index 0
@@ -299,7 +346,7 @@ class ChartsTab(QWidget):
         for symbol in self._watchlist:
             card = MiniChartWidget(symbol)
             card.set_chart_type(self._grid_chart_type)
-            card.doubleClicked.connect(self._on_card_double_clicked)
+            card.doubleClicked.connect(self.open_symbol)
             self._mini_charts[symbol] = card
             self._grid_card_status[symbol] = "empty"
 
@@ -341,7 +388,10 @@ class ChartsTab(QWidget):
 
     # --- grid <-> detail navigation ------------------------------------------
 
-    def _on_card_double_clicked(self, symbol):
+    def open_symbol(self, symbol):
+        """Open the full detail chart for `symbol`. Public entry point used by
+        watchlist-card double-clicks and by other tabs (e.g. the Screener's
+        "Open in Charts")."""
         self._detail_symbol = symbol
         self._detail_bars_cache = None
         self._detail_stats_cache = None
@@ -465,6 +515,7 @@ class ChartsTab(QWidget):
         self._refresh_thread.pause()
 
     def shutdown(self):
+        self.detail_chart.persist_state()
         self.compare_page.shutdown()
         self._refresh_thread.stop()
         self._refresh_thread.wait(5000)

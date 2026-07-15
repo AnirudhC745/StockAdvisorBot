@@ -17,7 +17,17 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
-from PySide6.QtCore import QEvent, QLocale, QPoint, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QItemSelection,
+    QItemSelectionModel,
+    QLocale,
+    QPoint,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QAction,
     QDoubleValidator,
@@ -50,6 +60,7 @@ from PySide6.QtWidgets import (
 
 from app.screener import filters as flt
 from app.screener import presets, scanner
+from app.screener.providers import PROFILE_FIELDS
 from app.storage import load_state, save_state
 from app.ui import theme
 from app.ui.screener_chart import PreviewChart, prepare_preview
@@ -58,6 +69,14 @@ from app.ui.screener_table import COLUMNS, SEARCH_COLUMNS, SnapshotModel, fmt_co
 log = logging.getLogger(__name__)
 
 MAX_SORT_KEYS = 3
+
+# Live (day-trading) auto-refresh of the currently-passing rows. A full
+# universe rescan is far too heavy to run on a timer, so live mode re-scans
+# only the visible/passing set (capped), on a short cadence, with a short
+# cache-trust window so those symbols actually re-download.
+LIVE_INTERVAL_MS = 30_000
+LIVE_FRESH_SECONDS = 30
+LIVE_MAX_SYMBOLS = 300
 
 
 # --------------------------------------------------------------------------
@@ -87,6 +106,38 @@ class ScanWorker(QThread):
             self.failed.emit("Scan cancelled")
         except Exception as exc:
             log.exception("Universe scan failed")
+            self.failed.emit(str(exc))
+
+
+class LiveRefreshWorker(QThread):
+    """Re-scans a targeted subset (the currently-passing rows) with a short
+    freshness window, so live mode only pays for what the user is watching.
+    Does not persist over the full on-disk snapshot."""
+
+    finished_ok = Signal(object)          # mini snapshot DataFrame
+    failed = Signal(str)
+
+    def __init__(self, symbols: list[dict], parent=None):
+        super().__init__(parent)
+        self._symbols = symbols
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            table = scanner.scan(
+                symbols=self._symbols,
+                fresh_seconds=LIVE_FRESH_SECONDS,
+                persist=False,
+                cancel_cb=lambda: self._cancel,
+            )
+            self.finished_ok.emit(table)
+        except scanner.ScanCancelled:
+            self.failed.emit("cancelled")
+        except Exception as exc:
+            log.exception("Live refresh failed")
             self.failed.emit(str(exc))
 
 
@@ -185,6 +236,10 @@ class MultiSelectCombo(WideDropdown):
         edit.installEventFilter(self)
         self.view().viewport().installEventFilter(self)
         self.activated.connect(self._on_activated)
+        # Values requested via set_checked() before their items exist (saved
+        # filters restore before the first snapshot fills the choice lists);
+        # applied — and removed from here — once set_choices() delivers them.
+        self._pending: set[str] = set()
         self._update_text()
 
     def wheelEvent(self, event):
@@ -215,14 +270,18 @@ class MultiSelectCombo(WideDropdown):
         item = self.model().item(row)
         if item is None:
             return
-        item.setCheckState(Qt.Unchecked if item.checkState() == Qt.Checked
-                           else Qt.Checked)
+        checked = item.checkState() != Qt.Checked
+        item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        # A manual toggle is an authoritative choice: don't let a stale
+        # pending value from a prior restore re-tick this item later.
+        self._pending.discard(item.text())
         self._update_text()
         self.selectionChanged.emit()
 
     def set_choices(self, values: list[str]):
-        """Rebuild the item list, keeping still-valid ticks."""
-        checked = set(self.checked_values())
+        """Rebuild the item list, keeping still-valid ticks and applying any
+        values that were requested before their items existed."""
+        checked = set(self.checked_values()) | self._pending
         model = self.model()
         self.blockSignals(True)
         model.clear()
@@ -232,6 +291,10 @@ class MultiSelectCombo(WideDropdown):
             item.setData(Qt.Checked if str(value) in checked else Qt.Unchecked,
                          Qt.CheckStateRole)
             model.appendRow(item)
+        # Keep only still-unfulfilled requests pending (the column may fill in
+        # a later enrichment pass); drop the ones we just satisfied.
+        present = {str(v) for v in values}
+        self._pending = {v for v in self._pending if v not in present}
         self.blockSignals(False)
         self._update_text()
 
@@ -240,6 +303,13 @@ class MultiSelectCombo(WideDropdown):
         return [model.item(i).text() for i in range(model.rowCount())
                 if model.item(i).checkState() == Qt.Checked]
 
+    def _effective_values(self) -> list[str]:
+        """Ticked items plus not-yet-materialized pending requests, so a
+        restored selection survives round-tripping before its data loads."""
+        values = self.checked_values()
+        seen = set(values)
+        return values + [v for v in sorted(self._pending) if v not in seen]
+
     def set_checked(self, values: list[str]):
         wanted = {str(v) for v in values}
         model = self.model()
@@ -247,11 +317,14 @@ class MultiSelectCombo(WideDropdown):
         for i in range(model.rowCount()):
             item = model.item(i)
             item.setCheckState(Qt.Checked if item.text() in wanted else Qt.Unchecked)
+        present = {model.item(i).text() for i in range(model.rowCount())}
+        # Remember requests we couldn't honor yet; forget any prior ones.
+        self._pending = wanted - present
         self.blockSignals(False)
         self._update_text()
 
     def _update_text(self):
-        values = self.checked_values()
+        values = self._effective_values()
         if not values:
             text = "Any"
         elif len(values) == 1:
@@ -454,7 +527,7 @@ class FilterRow(QWidget):
 
     def selection(self) -> dict | None:
         if self.fdef.kind == "choice":
-            values = self.multi.checked_values()
+            values = self.multi._effective_values()
             return {"kind": "choice", "values": values} if values else None
         if self.combo.currentIndex() <= 0:
             return None
@@ -542,6 +615,7 @@ class ScreenerTab(QWidget):
         self._scan_worker: ScanWorker | None = None
         self._enrich_worker: EnrichWorker | None = None
         self._preview_worker: PreviewWorker | None = None
+        self._live_worker: LiveRefreshWorker | None = None
         self._preview_generation = 0
         self._pending_preview: tuple[str, str] | None = None
         self._last_enrich_refresh = 0.0
@@ -550,6 +624,10 @@ class ScreenerTab(QWidget):
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(220)
         self._debounce.timeout.connect(self._refresh_view)
+
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(LIVE_INTERVAL_MS)
+        self._live_timer.timeout.connect(self._tick_live)
 
         self._build_ui()
         self._load_persisted()
@@ -610,6 +688,16 @@ class ScreenerTab(QWidget):
         menu.addAction("Copy tickers only", self._copy_tickers)
         export_btn.setMenu(menu)
         bar.addWidget(export_btn)
+
+        self.live_btn = QPushButton("🔴 Live")
+        self.live_btn.setCheckable(True)
+        self.live_btn.setObjectName("toggleBtn")
+        self.live_btn.setToolTip(
+            "Auto-refresh the passing rows every 30s (day-trading mode). "
+            f"Re-scans up to {LIVE_MAX_SYMBOLS} of the currently-visible symbols, "
+            "not the whole universe.")
+        self.live_btn.toggled.connect(self._on_live_toggled)
+        bar.addWidget(self.live_btn)
 
         self.scan_btn = QPushButton("Scan Universe")
         self.scan_btn.setProperty("primary", True)
@@ -786,6 +874,10 @@ class ScreenerTab(QWidget):
     # ---- filters / view refresh ----------------------------------------------
 
     def active_filters(self) -> dict:
+        """Selections that actually constrain the current view. Skips rows
+        disabled because their column is missing from this snapshot — those
+        can't filter anything now, so they shouldn't inflate the active count
+        or the mask (apply_filters would no-op them anyway)."""
         active = {}
         for key, row in self.filter_rows.items():
             if not row.isEnabled():
@@ -794,6 +886,18 @@ class ScreenerTab(QWidget):
             if selection:
                 active[key] = selection
         return active
+
+    def all_selections(self) -> dict:
+        """Every row's selection, including rows disabled by missing columns.
+        Used for persistence so a saved filter over a column the current
+        provider can't fill (e.g. short float) survives instead of being
+        silently dropped when the app quits."""
+        out = {}
+        for key, row in self.filter_rows.items():
+            selection = row.selection()
+            if selection:
+                out[key] = selection
+        return out
 
     def set_active_filters(self, spec: dict):
         for key, row in self.filter_rows.items():
@@ -882,7 +986,7 @@ class ScreenerTab(QWidget):
         if wild and math.isfinite(wild[1]):
             parts.append(f"most volatile {wild[0]} {wild[1]:.1f}%")
         if "last_updated" in self._snapshot.columns:
-            stamp = self._snapshot["last_updated"].iloc[0]
+            stamp = self._snapshot["last_updated"].max()
             if isinstance(stamp, (int, float)) and math.isfinite(stamp):
                 parts.append("updated " + datetime.fromtimestamp(stamp).strftime("%H:%M"))
         self.stats_label.setText("  ·  ".join(parts))
@@ -964,6 +1068,98 @@ class ScreenerTab(QWidget):
     def _scan_finished_ui(self):
         self.scan_btn.setEnabled(True)
         self.cancel_btn.setVisible(False)
+
+    # ---- live (day-trading) refresh ------------------------------------------
+
+    def _on_live_toggled(self, on: bool):
+        if on:
+            self._live_timer.start()
+            self._tick_live()   # immediate first refresh, don't wait a full interval
+        else:
+            self._live_timer.stop()
+            if self._snapshot is not None and not self._snapshot.empty:
+                self._set_status("Live off.")
+
+    def _live_target_symbols(self) -> list[dict]:
+        """Identity rows for the currently-passing set, capped and ordered by the
+        active sort so the top of what the user is looking at refreshes first."""
+        view = self.model.frame()
+        if view.empty:
+            return []
+        view = view.head(LIVE_MAX_SYMBOLS)
+        cols = [c for c in ("symbol", "name", "exchange") if c in view.columns]
+        return view[cols].to_dict("records")
+
+    def _tick_live(self):
+        if not self.live_btn.isChecked():
+            return
+        if self._snapshot is None or self._snapshot.empty:
+            return
+        # Don't compete with a full scan or a still-running prior live refresh.
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            return
+        if self._live_worker is not None and self._live_worker.isRunning():
+            return
+        targets = self._live_target_symbols()
+        if not targets:
+            return
+        self._live_worker = LiveRefreshWorker(targets, self)
+        self._live_worker.finished_ok.connect(self._on_live_rows)
+        self._live_worker.failed.connect(self._on_live_failed)
+        self._live_worker.start()
+        self._set_status(f"Live: refreshing {len(targets)} symbol"
+                         f"{'s' if len(targets) != 1 else ''}…")
+
+    def _on_live_rows(self, mini: pd.DataFrame):
+        if mini is None or mini.empty or self._snapshot is None:
+            return
+        self._merge_live_rows(mini)
+        self._refresh_view_preserving()
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self._set_status(f"Live: updated {len(mini)} rows at {stamp}.")
+
+    def _on_live_failed(self, message: str):
+        if message != "cancelled":
+            self._set_status(f"Live refresh hiccup: {message}")
+
+    def _merge_live_rows(self, mini: pd.DataFrame):
+        """Overwrite the computed metric columns of matching rows in the full
+        snapshot with fresh values, keyed by symbol. Identity, profile, and
+        news columns are left untouched (the mini scan doesn't own them)."""
+        snap = self._snapshot
+        protected = {"name", "exchange", "news_count", *PROFILE_FIELDS}
+        cols = [c for c in mini.columns
+                if c in snap.columns and c != "symbol" and c not in protected]
+        if not cols:
+            return
+        snap_i = snap.set_index("symbol")
+        mini_i = mini.set_index("symbol")
+        common = snap_i.index.intersection(mini_i.index)
+        if len(common):
+            snap_i.loc[common, cols] = mini_i.loc[common, cols]
+        self._snapshot = snap_i.reset_index()
+
+    def _refresh_view_preserving(self):
+        """Re-run the filter/sort/view but keep the user's scroll position and
+        row selection — set_frame() resets the model, which otherwise jumps the
+        table to the top and drops the selection on every live tick."""
+        vbar = self.table.verticalScrollBar()
+        scroll = vbar.value()
+        selected = set(self._selected_symbols())
+        self._refresh_view()
+        if selected:
+            sel_model = self.table.selectionModel()
+            last_col = self.model.columnCount() - 1
+            selection = QItemSelection()
+            for r in range(self.model.rowCount()):
+                if self.model.symbol_at(r) in selected:
+                    selection.select(self.model.index(r, 0),
+                                     self.model.index(r, last_col))
+            sel_model.blockSignals(True)
+            sel_model.select(selection,
+                             QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+            sel_model.blockSignals(False)
+        vbar.setValue(min(scroll, vbar.maximum()))
 
     def _adopt_snapshot(self, table: pd.DataFrame, announce: bool = True):
         table = table.copy()
@@ -1275,23 +1471,52 @@ class ScreenerTab(QWidget):
             box = self._category_boxes.get(category)
             if box is not None:
                 box.set_collapsed(True)
+        if state.get("screener_live"):
+            # Reflect the persisted state without kicking off polling now —
+            # showEvent starts the timer once the tab is actually visible.
+            self.live_btn.blockSignals(True)
+            self.live_btn.setChecked(True)
+            self.live_btn.blockSignals(False)
 
     def _set_status(self, text: str):
         self.status_label.setText(text)
 
+    # ---- tab visibility ------------------------------------------------------
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Resume live polling when the tab comes back into view.
+        if self.live_btn.isChecked() and not self._live_timer.isActive():
+            self._live_timer.start()
+            self._tick_live()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        # Don't poll a tab the user isn't looking at.
+        self._live_timer.stop()
+
+    def _stop_live(self):
+        self._live_timer.stop()
+        if self._live_worker is not None and self._live_worker.isRunning():
+            self._live_worker.cancel()
+            self._live_worker.wait(10_000)
+        self._live_worker = None
+
     def shutdown(self):
         try:
             state = load_state()
-            state["screener_last_filters"] = self.active_filters()
+            state["screener_last_filters"] = self.all_selections()
             state["screener_hidden_columns"] = [
                 spec.key for i, spec in enumerate(COLUMNS)
                 if self.table.isColumnHidden(i)]
             state["screener_collapsed_categories"] = [
                 category for category, box in self._category_boxes.items()
                 if box.is_collapsed()]
+            state["screener_live"] = self.live_btn.isChecked()
             save_state(state)
         except Exception:
             log.exception("Couldn't persist screener state")
+        self._stop_live()
         if self._scan_worker is not None and self._scan_worker.isRunning():
             self._scan_worker.cancel()
             self._scan_worker.wait(10_000)

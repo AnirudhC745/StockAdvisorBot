@@ -84,6 +84,13 @@ class SettingsTab(QWidget):
         self.ma_long.setSuffix(" days")
         self.ma_long.setToolTip("Length of the long-term trend. Must be bigger than the short-term one.")
         ma_form.addRow("Long-term trend:", self.ma_long)
+        self.scan_universe = QCheckBox("Also scan the whole US market for these crossovers (not just my watchlist)")
+        self.scan_universe.setToolTip(
+            "Checks every NYSE/NASDAQ/AMEX stock for the crossover above, using the "
+            "Screener's cached market data. The first market-wide check just learns "
+            "each stock's current trend quietly; after that you're alerted only when a "
+            "stock actually crosses. Runs about every 15 minutes during market hours.")
+        ma_form.addRow(self.scan_universe)
         layout.addWidget(ma_box)
 
         # --- RSI ---
@@ -225,6 +232,7 @@ class SettingsTab(QWidget):
         self.market_hours_only.setChecked(settings["market_hours_only"])
         self.ma_short.setValue(settings["ma_short_window"])
         self.ma_long.setValue(settings["ma_long_window"])
+        self.scan_universe.setChecked(settings.get("scan_universe", False))
         self.rsi_window.setValue(settings["rsi_window"])
         self.rsi_oversold.setValue(settings["rsi_oversold"])
         self.rsi_overbought.setValue(settings["rsi_overbought"])
@@ -319,6 +327,7 @@ class SettingsTab(QWidget):
                 "market_hours_only": self.market_hours_only.isChecked(),
                 "ma_short_window": self.ma_short.value(),
                 "ma_long_window": self.ma_long.value(),
+                "scan_universe": self.scan_universe.isChecked(),
                 "rsi_window": self.rsi_window.value(),
                 "rsi_oversold": self.rsi_oversold.value(),
                 "rsi_overbought": self.rsi_overbought.value(),

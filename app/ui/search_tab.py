@@ -79,9 +79,9 @@ class DetailThread(QThread):
         self._want_stats = want_stats
 
     def run(self):
-        from app.chart_data import fetch_bars, fetch_key_stats
+        from app.chart_data import fetch_detail_bars, fetch_key_stats
 
-        bars = fetch_bars(self._symbol, self._timeframe)
+        bars = fetch_detail_bars(self._symbol, self._timeframe)
         stats = fetch_key_stats(self._symbol) if self._want_stats else None
         self.detail_ready.emit(self._symbol, self._timeframe, bars, stats)
 

@@ -98,7 +98,7 @@ class MainWindow(QMainWindow):
     def _open_symbol_in_charts(self, symbol: str):
         """Jump from the Screener to the Charts tab's detail view."""
         self._tabs.setCurrentWidget(self.charts_tab)
-        self.charts_tab._on_card_double_clicked(symbol)
+        self.charts_tab.open_symbol(symbol)
 
     def _scan_symbol_news(self, symbol: str):
         """Jump from the Screener to News: make sure the symbol is watched

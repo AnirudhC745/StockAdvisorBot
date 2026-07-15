@@ -48,9 +48,15 @@ def _notify(progress_cb, done: int, total: int, message: str):
         progress_cb(done, total, message)
 
 
-def _stale_split(symbols: list[str], shard: dict) -> tuple[list[str], list[str]]:
+def _stale_split(symbols: list[str], shard: dict,
+                 fresh_seconds: float = FRESH_SECONDS) -> tuple[list[str], list[str]]:
     """Partition into (needs_full_download, needs_topup). Fresh symbols are in
-    neither list. Cached-but-old symbols with a small gap only fetch the gap."""
+    neither list. Cached-but-old symbols with a small gap only fetch the gap.
+
+    `fresh_seconds` is the trust window: bars fetched more recently than this
+    are reused as-is. A live (intraday) refresh passes a short window so the
+    targeted symbols actually re-download; the default full scan keeps the
+    15-minute cadence."""
     now = time.time()
     full, topup = [], []
     for symbol in symbols:
@@ -58,7 +64,7 @@ def _stale_split(symbols: list[str], shard: dict) -> tuple[list[str], list[str]]
         if bars is None or bars.empty or len(bars) < 30:
             full.append(symbol)
             continue
-        if now - shard["fetched_at"].get(symbol, 0) < FRESH_SECONDS:
+        if now - shard["fetched_at"].get(symbol, 0) < fresh_seconds:
             continue
         gap_days = (datetime.now() - bars.index[-1].to_pydatetime().replace(tzinfo=None)).days
         if gap_days > 25:
@@ -98,13 +104,19 @@ def scan(
     provider: DataProvider | None = None,
     progress_cb=None,
     cancel_cb=None,
+    fresh_seconds: float = FRESH_SECONDS,
+    persist: bool = True,
 ) -> pd.DataFrame:
-    """Run a full scan and return the snapshot DataFrame (also persisted).
+    """Run a full scan and return the snapshot DataFrame.
 
     symbols: [{symbol, name, exchange}, ...]; defaults to the whole universe.
     progress_cb(done, total, message) fires per shard; cancel_cb() -> True
     aborts with ScanCancelled (already-scanned shards stay cached, so the next
     scan resumes cheaply).
+    fresh_seconds: cache trust window (see _stale_split). A live refresh of a
+    targeted symbol subset passes a short window to force fresh bars.
+    persist: when False (targeted live refresh), the returned table is NOT
+    saved over the full snapshot on disk — only the shard bar caches update.
     """
     provider = provider or get_provider()
     if symbols is None:
@@ -126,7 +138,7 @@ def scan(
         shard_symbols = groups[sid]
         shard = store.load_shard(sid)
 
-        full, topup = _stale_split(shard_symbols, shard)
+        full, topup = _stale_split(shard_symbols, shard, fresh_seconds)
         if full or topup:
             _download_shard(provider, shard, full, topup)
             store.save_shard(sid, shard)
@@ -156,13 +168,57 @@ def scan(
         table = table[ordered].reset_index(drop=True)
         table["last_updated"] = time.time()
         table = merge_profiles(table, store.load_profiles())
-        store.save_snapshot(table)
+        if persist:
+            store.save_snapshot(table)
     return table
 
 
 def load_cached_snapshot() -> tuple[pd.DataFrame | None, float]:
     """Last finished scan (already profile-merged), for instant tab startup."""
     return store.load_snapshot()
+
+
+def stream_universe_bars(
+    symbols: list[dict] | None = None,
+    provider: DataProvider | None = None,
+    fresh_seconds: float = FRESH_SECONDS,
+    progress_cb=None,
+    cancel_cb=None,
+):
+    """Yield (identity_row, bars_df) for each universe symbol, one shard at a
+    time, refreshing stale bars as it goes (same cache + freshness rules as
+    scan()). Memory stays flat — a shard's worth at a time — and the caller
+    decides what to compute per symbol.
+
+    This is the lightweight cousin of scan(): it does NOT build the indicator
+    snapshot or persist a snapshot.pkl, so the poller can run a market-wide
+    strategy sweep off the already-cached bars without the full screener cost.
+    """
+    provider = provider or get_provider()
+    if symbols is None:
+        symbols = load_universe()
+    identity = {row["symbol"]: row for row in symbols}
+    groups = store.group_by_shard(list(identity))
+    total = len(identity)
+    done = 0
+
+    for sid in sorted(groups):
+        _check_cancel(cancel_cb)
+        shard_symbols = groups[sid]
+        shard = store.load_shard(sid)
+
+        full, topup = _stale_split(shard_symbols, shard, fresh_seconds)
+        if full or topup:
+            _download_shard(provider, shard, full, topup)
+            store.save_shard(sid, shard)
+
+        for symbol in shard_symbols:
+            bars = shard["bars"].get(symbol)
+            if bars is not None and not bars.empty:
+                yield identity[symbol], bars
+
+        done += len(shard_symbols)
+        _notify(progress_cb, done, total, f"Market scan {done:,}/{total:,}")
 
 
 # ---- profile enrichment ------------------------------------------------------

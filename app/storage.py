@@ -14,6 +14,9 @@ DEFAULT_SETTINGS = {
     "poll_interval_minutes": 5,
     "ma_short_window": 20,
     "ma_long_window": 50,
+    # When True, the trend-crossover check also sweeps the whole US market
+    # (via the screener's cached universe bars), not just holdings/watchlist.
+    "scan_universe": False,
     "rsi_window": 14,
     "rsi_oversold": 30,
     "rsi_overbought": 70,
@@ -52,6 +55,7 @@ DEFAULT_STATE = {
     "settings": DEFAULT_SETTINGS,
     "alert_history": [],  # [{timestamp, symbol, strategy, action, message}, ...]
     "last_strategy_state": {},  # {"SYMBOL:strategy": "state"} for edge-triggering
+    "last_universe_scan_ts": 0.0,  # unix ts of the last market-wide crossover sweep
     # Finnhub API key for the news engine. Stored here (local app-support dir),
     # never hardcoded in source, so it isn't committed anywhere.
     "finnhub_api_key": "",
@@ -75,6 +79,13 @@ DEFAULT_STATE = {
     "screener_presets": {},
     "screener_last_filters": {},
     "screener_hidden_columns": [],
+    "screener_live": False,
+    # Charts tab: user-defined custom indicators {name: {name, pane, steps}},
+    # saved indicator layouts {name: [instances]}, and the last-session chart
+    # setup (type/timeframe/active indicators) so the tab reopens as left.
+    "chart_custom_indicators": {},
+    "chart_layouts": {},
+    "chart_last_state": {},
 }
 
 
