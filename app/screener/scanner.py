@@ -56,22 +56,13 @@ def _stale_split(symbols: list[str], shard: dict,
     `fresh_seconds` is the trust window: bars fetched more recently than this
     are reused as-is. A live (intraday) refresh passes a short window so the
     targeted symbols actually re-download; the default full scan keeps the
-    15-minute cadence."""
-    now = time.time()
-    full, topup = [], []
-    for symbol in symbols:
-        bars = shard["bars"].get(symbol)
-        if bars is None or bars.empty or len(bars) < 30:
-            full.append(symbol)
-            continue
-        if now - shard["fetched_at"].get(symbol, 0) < fresh_seconds:
-            continue
-        gap_days = (datetime.now() - bars.index[-1].to_pydatetime().replace(tzinfo=None)).days
-        if gap_days > 25:
-            full.append(symbol)
-        else:
-            topup.append(symbol)
-    return full, topup
+    15-minute cadence. (Logic lives in intel's FreshnessPolicy now — this
+    wrapper keeps the scanner's call sites and signature unchanged.)"""
+    from app.intel.data.bars import FreshnessPolicy
+
+    policy = FreshnessPolicy(fresh_seconds=fresh_seconds)
+    return policy.split(symbols, shard["bars"], shard["fetched_at"],
+                        now_epoch=time.time(), now_local=datetime.now())
 
 
 def _download_shard(provider: DataProvider, shard: dict, full: list[str], topup: list[str]):

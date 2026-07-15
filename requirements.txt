@@ -3,5 +3,6 @@ pyqtgraph
 yfinance
 pandas
 numpy
+pyarrow
 pyobjc-framework-Vision
 pyobjc-framework-Quartz

@@ -1,24 +1,28 @@
 """On-disk caches for the screener, under app support (survives restarts).
 
 Three caches:
-  * bars    -- per-symbol daily OHLCV tails, pickled in 32 hash shards so a
-               scan streams shard-by-shard instead of holding the whole
-               universe's history in memory.
+  * bars    -- per-symbol daily OHLCV tails in 32 hash shards. As of platform
+               Milestone 2 this delegates to app.intel.data.bars.BarStore:
+               same shard scheme and freshness semantics, Parquet on disk
+               (legacy pickle shards are read lazily and retired on the next
+               save, so one full scan completes the migration).
   * snapshot -- the finished metrics table (one wide DataFrame), so the tab
                has data the instant it opens.
   * profiles -- company fundamentals per symbol with fetch timestamps, filled
                incrementally by the enrichment worker and merged into the
                snapshot on load.
+
+The module-level function API is unchanged — scanner and tabs are untouched.
 """
 
 import logging
 import pickle
 import time
-import zlib
 from pathlib import Path
 
 import pandas as pd
 
+from app.intel.data.bars import BARS_TAIL_ROWS, N_SHARDS, BarStore
 from app.storage import APP_SUPPORT_DIR
 
 log = logging.getLogger(__name__)
@@ -28,25 +32,37 @@ BARS_DIR = SCREENER_DIR / "bars"
 SNAPSHOT_FILE = SCREENER_DIR / "snapshot.pkl"
 PROFILES_FILE = SCREENER_DIR / "profiles.pkl"
 
-N_SHARDS = 32
-BARS_TAIL_ROWS = 560           # ~2y aligned with providers.HISTORY_PERIOD
 PROFILE_TTL_SECONDS = 3 * 86400
 
+_bar_store = BarStore(root=BARS_DIR, shard_count=N_SHARDS, tail_rows=BARS_TAIL_ROWS)
+
+
+# ---- bars shards (delegated) -------------------------------------------------
 
 def shard_id(symbol: str) -> int:
-    return zlib.crc32(symbol.encode()) % N_SHARDS
+    return _bar_store.shard_id(symbol)
 
 
 def group_by_shard(symbols: list[str]) -> dict[int, list[str]]:
-    groups: dict[int, list[str]] = {}
-    for symbol in symbols:
-        groups.setdefault(shard_id(symbol), []).append(symbol)
-    return groups
+    return _bar_store.group_by_shard(symbols)
 
 
-def _shard_path(sid: int) -> Path:
-    return BARS_DIR / f"bars_{sid:02d}.pkl"
+def load_shard(sid: int) -> dict:
+    """{"bars": {symbol: DataFrame}, "fetched_at": {symbol: unix_ts}}"""
+    return _bar_store.load_shard(sid)
 
+
+def save_shard(sid: int, shard: dict) -> None:
+    _bar_store.save_shard(sid, shard)
+
+
+def merge_bars(cached: pd.DataFrame | None, fresh: pd.DataFrame) -> pd.DataFrame:
+    """Append newly downloaded bars onto a cached tail, newest rows winning on
+    date collisions (today's partial bar gets replaced by later fetches)."""
+    return _bar_store.merge_bars(cached, fresh)
+
+
+# ---- pickle helpers (snapshot/profiles still use them) -------------------------
 
 def _atomic_pickle(path: Path, payload) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -65,34 +81,6 @@ def _safe_unpickle(path: Path):
     except Exception:
         log.exception("Corrupt cache file %s; ignoring", path)
         return None
-
-
-# ---- bars shards -----------------------------------------------------------
-
-def load_shard(sid: int) -> dict:
-    """{"bars": {symbol: DataFrame}, "fetched_at": {symbol: unix_ts}}"""
-    payload = _safe_unpickle(_shard_path(sid))
-    if isinstance(payload, dict) and "bars" in payload:
-        return payload
-    return {"bars": {}, "fetched_at": {}}
-
-
-def save_shard(sid: int, shard: dict) -> None:
-    # Keep only the tail each symbol's indicators actually need.
-    shard["bars"] = {
-        sym: df.iloc[-BARS_TAIL_ROWS:] for sym, df in shard["bars"].items()
-    }
-    _atomic_pickle(_shard_path(sid), shard)
-
-
-def merge_bars(cached: pd.DataFrame | None, fresh: pd.DataFrame) -> pd.DataFrame:
-    """Append newly downloaded bars onto a cached tail, newest rows winning on
-    date collisions (today's partial bar gets replaced by later fetches)."""
-    if cached is None or cached.empty:
-        return fresh
-    merged = pd.concat([cached, fresh])
-    merged = merged[~merged.index.duplicated(keep="last")].sort_index()
-    return merged.iloc[-BARS_TAIL_ROWS:]
 
 
 # ---- snapshot ---------------------------------------------------------------
@@ -132,7 +120,8 @@ def profile_is_fresh(entry: dict | None) -> bool:
 
 def clear_all() -> None:
     """Wipe every screener cache (troubleshooting hook)."""
-    for path in [SNAPSHOT_FILE, PROFILES_FILE, *BARS_DIR.glob("bars_*.pkl")]:
+    _bar_store.clear()
+    for path in [SNAPSHOT_FILE, PROFILES_FILE]:
         try:
             path.unlink(missing_ok=True)
         except OSError:
