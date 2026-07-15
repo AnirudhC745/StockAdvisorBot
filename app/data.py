@@ -46,18 +46,7 @@ def fetch_quote(symbol, history_period="6mo"):
         return None
 
 
-def sma(series: pd.Series, window: int) -> pd.Series:
-    return series.rolling(window=window).mean()
-
-
-def rsi(series: pd.Series, window: int = 14) -> pd.Series:
-    delta = series.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-
-    avg_gain = gain.ewm(alpha=1 / window, min_periods=window, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1 / window, min_periods=window, adjust=False).mean()
-
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    result = 100 - (100 / (1 + rs))
-    return result.fillna(100)  # zero avg_loss means all gains -> RSI 100
+# sma/rsi moved verbatim to the platform's single indicator-math home
+# (Milestone 3); re-exported here so strategies/backtest/charts keep their
+# original import path.
+from app.intel.features.ta import rsi, sma  # noqa: E402, F401
