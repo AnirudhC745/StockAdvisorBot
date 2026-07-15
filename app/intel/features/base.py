@@ -43,6 +43,11 @@ class SweepContext:
 
     as_of: pd.Timestamp
     benchmark_close: pd.Series | None = None
+    #: symbol -> sector name, from cached company profiles. Symbols absent
+    #: here (or mapped to None/"") are the explicit "unknown" bucket:
+    #: sector-relative features stay NaN for them — never faked against a
+    #: meaningless cohort.
+    sector_by_symbol: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -120,6 +125,15 @@ class PerSymbolBarEngine(FeatureEngine):
     def ctx_payload(self, ctx: SweepContext):
         return None
 
+    def post_process(self, df: pd.DataFrame, ctx: SweepContext) -> pd.DataFrame:
+        """Cross-sectional pass over the assembled per-symbol rows, run on
+        EVERY compute (never memoized — it may depend on context like the
+        sector map that isn't part of the per-symbol memo key). Receives the
+        raw frame BEFORE spec-reindexing, so chunk rows may carry private
+        working columns (prefix "_") that this hook consumes and the reindex
+        then drops."""
+        return df
+
     # ---- pipeline -----------------------------------------------------------------
 
     def compute(self, ctx: SweepContext,
@@ -159,7 +173,9 @@ class PerSymbolBarEngine(FeatureEngine):
 
         columns = [s.key for s in self.specs()]
         df = pd.DataFrame.from_dict(rows, orient="index")
-        df = df.reindex(index=[s for s in bars if s in rows], columns=columns)
+        df = df.reindex(index=[s for s in bars if s in rows])
+        df = self.post_process(df, ctx)
+        df = df.reindex(columns=columns)
         df = df.astype("float32")
         df.index.name = "symbol"
 
