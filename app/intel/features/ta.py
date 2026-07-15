@@ -125,6 +125,28 @@ def rolling_vwap(bars: pd.DataFrame, window=20) -> pd.Series:
     return pv / vol
 
 
+def _close_location_value(bars: pd.DataFrame) -> pd.Series:
+    """Chaikin CLV: where the close sits within the bar's range, -1..+1.
+    H == L bars contribute 0 (no information, standard convention)."""
+    span = (bars["High"] - bars["Low"]).replace(0, np.nan)
+    clv = ((bars["Close"] - bars["Low"]) - (bars["High"] - bars["Close"])) / span
+    return clv.fillna(0.0)
+
+
+def accumulation_distribution(bars: pd.DataFrame) -> pd.Series:
+    """Chaikin Accumulation/Distribution line: cumulative CLV x volume.
+    Unlike OBV (all-or-nothing on the close-to-close sign), A/D weights each
+    day by where within its own range it closed — intrabar accumulation."""
+    return (_close_location_value(bars) * bars["Volume"]).cumsum()
+
+
+def chaikin_money_flow(bars: pd.DataFrame, window: int = 20) -> pd.Series:
+    """CMF: volume-weighted average CLV over the window, bounded -1..+1."""
+    flow = (_close_location_value(bars) * bars["Volume"]).rolling(window).sum()
+    vol = bars["Volume"].rolling(window).sum().replace(0, np.nan)
+    return flow / vol
+
+
 # --------------------------------------------------------------------------
 # Bands / channels / cloud
 # --------------------------------------------------------------------------
