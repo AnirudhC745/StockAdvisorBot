@@ -10,7 +10,10 @@ riding on the frame (D9), never raised across the layer boundary.
 
 from __future__ import annotations
 
+import os
+from collections import OrderedDict
 from collections.abc import Mapping
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 
 import pandas as pd
@@ -81,3 +84,117 @@ class FeatureEngine:
         df.index.name = "symbol"
         return FeatureFrame(df=df, as_of=ctx.as_of, engine_key=self.key,
                             failures=failures)
+
+
+class PerSymbolBarEngine(FeatureEngine):
+    """Scaffold for the common engine shape: one pure row of floats per
+    symbol from its bars (plus an optional picklable context payload).
+
+    Provides the whole compute() pipeline — fingerprint memoization,
+    process-pool fan-out above PARALLEL_THRESHOLD with serial fallback,
+    failure records, float32 frame assembly. Subclasses supply:
+
+      chunk_fn()     -> a MODULE-LEVEL picklable  (items, payload) ->
+                        ({symbol: row_dict}, [(symbol, error_str)])
+      ctx_payload()  -> the picklable slice of SweepContext the rows depend
+                        on (None if none). It is part of the memo key, so a
+                        changed payload (e.g. new benchmark bar) recomputes.
+    """
+
+    cpu_bound = True
+    PARALLEL_THRESHOLD = 256
+    CHUNK = 64
+
+    def __init__(self, max_workers: int = 0, memo_size: int = 16384):
+        self._max_workers = max_workers          # 0 = auto (cores - 2)
+        self._memo: "OrderedDict[tuple, dict[str, float]]" = OrderedDict()
+        self._memo_size = memo_size
+        self.memo_hits = 0
+        self.memo_misses = 0
+
+    # ---- subclass hooks ---------------------------------------------------------
+
+    def chunk_fn(self):
+        raise NotImplementedError
+
+    def ctx_payload(self, ctx: SweepContext):
+        return None
+
+    # ---- pipeline -----------------------------------------------------------------
+
+    def compute(self, ctx: SweepContext,
+                bars: Mapping[str, pd.DataFrame]) -> FeatureFrame:
+        from app.intel.data.cache import bars_fingerprint
+
+        if not bars:
+            return self.empty_frame(ctx)
+
+        payload = self.ctx_payload(ctx)
+        payload_fp = (bars_fingerprint(payload)
+                      if isinstance(payload, (pd.Series, pd.DataFrame)) else payload)
+
+        rows: dict[str, dict[str, float]] = {}
+        todo: list[tuple[str, pd.DataFrame, tuple]] = []
+        for symbol, frame in bars.items():
+            memo_key = (bars_fingerprint(frame), payload_fp)
+            cached = self._memo.get(memo_key)
+            if cached is not None:
+                self._memo.move_to_end(memo_key)
+                self.memo_hits += 1
+                rows[symbol] = cached
+            else:
+                self.memo_misses += 1
+                todo.append((symbol, frame, memo_key))
+
+        errors: list[tuple[str, str]] = []
+        if todo:
+            fresh, errors = self._compute_todo(todo, payload)
+            keys_by_symbol = {symbol: memo_key for symbol, _f, memo_key in todo}
+            for symbol, row in fresh.items():
+                rows[symbol] = row
+                self._memo[keys_by_symbol[symbol]] = row
+                self._memo.move_to_end(keys_by_symbol[symbol])
+            while len(self._memo) > self._memo_size:
+                self._memo.popitem(last=False)
+
+        columns = [s.key for s in self.specs()]
+        df = pd.DataFrame.from_dict(rows, orient="index")
+        df = df.reindex(index=[s for s in bars if s in rows], columns=columns)
+        df = df.astype("float32")
+        df.index.name = "symbol"
+
+        as_of_str = str(ctx.as_of)
+        failures = tuple(
+            FailureRecord(symbol=symbol, engine=self.key, kind="compute_error",
+                          detail=detail, as_of=as_of_str)
+            for symbol, detail in errors)
+        return FeatureFrame(df=df, as_of=ctx.as_of, engine_key=self.key,
+                            failures=failures)
+
+    def _compute_todo(self, todo, payload):
+        fn = self.chunk_fn()
+        items = [(symbol, frame) for symbol, frame, _k in todo]
+        if len(items) < self.PARALLEL_THRESHOLD or self._workers() == 1:
+            return fn(items, payload)
+        chunks = [items[i:i + self.CHUNK] for i in range(0, len(items), self.CHUNK)]
+        rows: dict[str, dict[str, float]] = {}
+        errors: list[tuple[str, str]] = []
+        try:
+            with ProcessPoolExecutor(max_workers=self._workers()) as pool:
+                for chunk_rows, chunk_errors in pool.map(
+                        fn, chunks, [payload] * len(chunks)):
+                    rows.update(chunk_rows)
+                    errors.extend(chunk_errors)
+        except Exception:  # noqa: BLE001 — pool failure (sandbox, spawn) -> serial fallback
+            return fn(items, payload)
+        return rows, errors
+
+    def _workers(self) -> int:
+        if self._max_workers > 0:
+            return self._max_workers
+        return max(1, (os.cpu_count() or 4) - 2)
+
+    @property
+    def cache_info(self) -> dict:
+        return {"hits": self.memo_hits, "misses": self.memo_misses,
+                "size": len(self._memo)}
