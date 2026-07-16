@@ -97,6 +97,7 @@ class UniverseSweep:
     def run(self, bars: Mapping[str, pd.DataFrame], *,
             benchmark_close: pd.Series | None = None,
             sector_by_symbol: Mapping[str, str] | None = None,
+            news_signals: Mapping[str, list] | None = None,
             as_of: pd.Timestamp | None = None,
             progress: ProgressFn | None = None,
             cancel: CancelFn | None = None,
@@ -105,7 +106,8 @@ class UniverseSweep:
         as_of = as_of if as_of is not None else pd.Timestamp(self._clock.today())
         run_id = f"sweep-{as_of.date().isoformat()}-{uuid.uuid4().hex[:8]}"
         ctx = SweepContext(as_of=as_of, benchmark_close=benchmark_close,
-                           sector_by_symbol=sector_by_symbol)
+                           sector_by_symbol=sector_by_symbol,
+                           news_signals=news_signals)
 
         engines = self.enabled_engines()
         frames: list[tuple[str, pd.DataFrame]] = []
@@ -125,6 +127,11 @@ class UniverseSweep:
             except Exception as exc:  # noqa: BLE001 — a sweep never aborts (D9)
                 log.exception("engine %s failed wholesale", engine.key)
                 skipped.append((engine.key, f"{type(exc).__name__}: {exc}"))
+                continue
+            if result.df.empty and bars:
+                # Ran fine but had nothing to say (no payload/coverage) —
+                # visible as a skip, not silently absent (acceptance rule).
+                skipped.append((engine.key, "no data payload/coverage"))
                 continue
             timings[engine.key] = time.perf_counter() - t0
             if hasattr(engine, "cache_info"):

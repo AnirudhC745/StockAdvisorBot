@@ -48,6 +48,12 @@ class SweepContext:
     #: sector-relative features stay NaN for them — never faked against a
     #: meaningless cohort.
     sector_by_symbol: Mapping[str, str] | None = None
+    #: symbol -> list of analyzed news-signal dicts ({signal, importance,
+    #: confidence, timestamp, ...}), pre-fetched by the orchestration side
+    #: (engines never touch the network). A symbol PRESENT with an empty
+    #: list was scanned and is quiet — that is data; a symbol ABSENT was
+    #: never covered and must stay NaN, never zero.
+    news_signals: Mapping[str, list] | None = None
 
 
 @dataclass(frozen=True, eq=False)

@@ -185,11 +185,19 @@ class IntelScoreWorker(QThread):
                 self.failed.emit("No cached bars — run Scan Universe first.")
                 return
 
+            # News pillar payload from the app's own scan history — free,
+            # zero network; watchlist = the honestly-covered set.
+            import pandas as _pd
+            from app.intel.features.news import signals_from_history
+            from app.storage import load_state as _load_state
+            news_payload = signals_from_history(_load_state(), _pd.Timestamp.now())
+
             sweep = UniverseSweep(
                 load_config(),
                 pit=PointInTimeStore(APP_SUPPORT_DIR / "intel"))
             _features, cards, report = sweep.run(
                 bars, benchmark_close=bench, sector_by_symbol=self._sectors,
+                news_signals=news_payload,
                 cancel=lambda: self._cancel)
             scores = {c.symbol: c.total for c in cards}
             self.finished_ok.emit(scores, {c.symbol: c for c in cards},

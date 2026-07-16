@@ -30,7 +30,12 @@ def universe():
              "Close": close, "Volume": 1e6 + rng.integers(0, 5e5, 400)}, index=idx)
         sectors[symbol] = f"Sector{i % 8}"
     bench = pd.Series(400 + rng.normal(0, 2, 400).cumsum(), index=idx)
-    return bars, sectors, bench
+    news = {f"EQ{i:03d}": ([{"symbol": f"EQ{i:03d}", "signal": "BUY",
+                             "importance": 80, "confidence": 80,
+                             "timestamp": "2026-07-09T14:00:00"}]
+                            if i % 3 == 0 else [])
+            for i in range(30)}                       # 30 covered, rest absent
+    return bars, sectors, bench, news
 
 
 @pytest.fixture
@@ -44,10 +49,11 @@ def make_sweep(pit=None, overrides=None):
 
 
 def test_end_to_end_sweep(universe, pit):
-    bars, sectors, bench = universe
+    bars, sectors, bench, news = universe
     progress_msgs = []
     features, cards, report = make_sweep(pit).run(
         bars, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF,
+        news_signals=news,
         progress=lambda d, t, m: progress_msgs.append((d, t, m)))
 
     # Every registered engine contributed its full spec set.
@@ -55,6 +61,13 @@ def test_end_to_end_sweep(universe, pit):
     assert features.shape == (N_SYMBOLS, expected_cols)
     assert report.symbols_ok == N_SYMBOLS
     assert len(cards) == N_SYMBOLS
+    assert set(report.engine_timings) == set(engine_registry.keys())
+
+    # Coverage semantics: covered symbols score the news pillar, absent
+    # symbols get a skip stamp — "no coverage", never zero.
+    by_symbol = {c.symbol: c for c in cards}
+    assert "news" not in by_symbol["EQ000"].skipped_pillars
+    assert "news" in by_symbol["EQ199"].skipped_pillars
 
     # Ranked, explained output: totals are finite, cards render.
     totals = pd.Series({c.symbol: c.total for c in cards})
@@ -63,22 +76,23 @@ def test_end_to_end_sweep(universe, pit):
     best = max(cards, key=lambda c: c.total)
     assert best.symbol in best.explain()
 
-    # Report contents: every engine timed, memo stats present, progress ran.
-    assert set(report.engine_timings) == set(engine_registry.keys())
+    # Report contents: memo stats present for the bar engines, progress ran.
     assert all(stats["misses"] > 0 for stats in report.engine_memo.values())
     assert progress_msgs and progress_msgs[-1][2] == "Scoring…"
 
-    # PIT persistence: one features file per engine + composite scores.
+    # PIT persistence: one features file per engine + composite scores
+    # (news covers only the payload symbols).
     for key in engine_registry.keys():
         stored = pit.as_of("features", AS_OF, key=key)
-        assert stored is not None and len(stored) == N_SYMBOLS
+        assert stored is not None
+        assert len(stored) == (30 if key == "news" else N_SYMBOLS)
     scores = pit.as_of("scores", AS_OF, key="composite")
     assert scores is not None
     assert scores.loc[best.symbol, "intel_score"] == pytest.approx(best.total)
 
 
 def test_same_day_rerun_is_idempotent(universe, pit):
-    bars, sectors, bench = universe
+    bars, sectors, bench, _news = universe
     sweep = make_sweep(pit)
     sweep.run(bars, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF)
     sweep.run(bars, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF)
@@ -87,7 +101,7 @@ def test_same_day_rerun_is_idempotent(universe, pit):
 
 def test_disabling_an_engine_renormalizes_without_code_changes(universe):
     """The acceptance lever: config kills a pillar, scores stay well-formed."""
-    bars, sectors, bench = universe
+    bars, sectors, bench, _news = universe
     small = dict(list(bars.items())[:40])
 
     full_features, full_cards, _ = make_sweep().run(
@@ -107,7 +121,7 @@ def test_disabling_an_engine_renormalizes_without_code_changes(universe):
 
 
 def test_engine_failure_skips_not_aborts(universe):
-    bars, sectors, bench = universe
+    bars, sectors, bench, _news = universe
     small = dict(list(bars.items())[:10])
 
     class ExplodingEngine:
@@ -163,5 +177,6 @@ def test_full_sweep_five_thousand_within_budget():
         bars, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF)
     elapsed = time.perf_counter() - start
     assert len(cards) == 5000 and report.symbols_ok == 5000
+    assert ("news", "no data payload/coverage") in report.skipped_engines
     assert elapsed < 75.0, f"full 5k sweep took {elapsed:.1f}s (budget 75s)"
     print(f"\nfull 5k sweep: {elapsed:.1f}s — " + report.summary())

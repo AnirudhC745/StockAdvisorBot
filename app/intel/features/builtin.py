@@ -7,6 +7,7 @@ individual engine modules remain importable on their own for tests.
 """
 
 from app.intel.features import (  # noqa: F401  (imports ARE the registration)
+    news,
     patterns,
     structure,
     technical,
