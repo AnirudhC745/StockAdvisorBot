@@ -8,6 +8,7 @@ polling cadence.
 """
 
 import datetime
+import logging
 import threading
 import time
 from zoneinfo import ZoneInfo
@@ -23,6 +24,8 @@ from app.strategies import (
     moving_average_crossover,
     run_all_strategies,
 )
+
+log = logging.getLogger(__name__)
 
 EASTERN = ZoneInfo("America/New_York")
 
@@ -125,9 +128,65 @@ class PollerThread(QThread):
         if settings.get("scan_universe"):
             self._poll_universe(state, settings)
 
+        # Intel-score alerts (opt-in): consume the platform's latest persisted
+        # composite scores for holdings/watchlist symbols — a cheap PIT read,
+        # never a sweep. Hysteresis + persistence live in SignalPolicy.
+        if settings.get("intel_alerts_enabled"):
+            self._check_intel_signals(state, settings, symbols)
+
         save_state(state)
         self.status_message.emit("Last checked: " + datetime.datetime.now().strftime("%H:%M:%S"))
         self.poll_completed.emit()
+
+    def _check_intel_signals(self, state: dict, settings: dict, symbols: list):
+        """Edge-triggered intel-score alerts for watched symbols, from the
+        latest persisted sweep. Failures never break the poll loop."""
+        try:
+            import math
+
+            import pandas as pd
+
+            from app.intel.data.pit import PointInTimeStore
+            from app.intel.decision.signals import SignalPolicy
+            from app.storage import APP_SUPPORT_DIR
+
+            if not symbols:
+                return
+            pit = PointInTimeStore(APP_SUPPORT_DIR / "intel")
+            frame = pit.as_of("scores", datetime.date.today(), key="composite")
+            if frame is None or "intel_score" not in frame.columns:
+                return
+            scores = {s: float(frame.loc[s, "intel_score"]) for s in symbols
+                      if s in frame.index
+                      and math.isfinite(float(frame.loc[s, "intel_score"]))}
+            if not scores:
+                return
+            policy = SignalPolicy(
+                enter_score=float(settings.get("intel_enter_score", 80.0)),
+                exit_score=float(settings.get("intel_exit_score", 70.0)),
+                min_persistence=int(settings.get("intel_min_persistence", 2)))
+            ideas, new_states = policy.evaluate(
+                scores, state.get("intel_signal_state", {}), pd.Timestamp.now())
+            state["intel_signal_state"] = new_states
+            for idea in ideas:
+                alert = {
+                    "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+                    "symbol": idea.symbol,
+                    "strategy": "intel_score",
+                    "strategy_label": "Intel Score",
+                    "action": "BUY" if idea.side == "enter" else "SELL",
+                    "message": idea.summary,
+                }
+                state["alert_history"].insert(0, alert)
+                state["alert_history"] = state["alert_history"][:500]
+                self.alert_triggered.emit(alert)
+                send_macos_notification(
+                    title=f"{alert['action']}: {idea.symbol}",
+                    subtitle="Intel Score",
+                    message=idea.summary,
+                )
+        except Exception:  # noqa: BLE001 — alerts are a bonus, polling is the job
+            log.exception("Intel-score alert pass failed")
 
     def _poll_universe(self, state: dict, settings: dict):
         """Sweep the whole US market for the trend crossover, off the screener's

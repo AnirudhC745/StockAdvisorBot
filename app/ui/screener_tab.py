@@ -141,6 +141,66 @@ class LiveRefreshWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class IntelScoreWorker(QThread):
+    """Runs a full intel sweep (all pillar engines + composite scoring) over
+    the CACHED bar store — zero network. Emits the per-symbol scores, the
+    full score cards (for the explain bar), and the report summary."""
+
+    finished_ok = Signal(object, object, str)   # scores: {sym: float}, cards: {sym: ScoreCard}, summary
+    failed = Signal(str)
+
+    def __init__(self, symbols: list[str], sectors: dict, parent=None):
+        super().__init__(parent)
+        self._symbols = symbols
+        self._sectors = sectors
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            from app.intel.core.config import load_config
+            from app.intel.data.pit import PointInTimeStore
+            from app.intel.orchestration.sweep import SweepCancelled, UniverseSweep
+            from app.screener import store as screener_store
+            from app.storage import APP_SUPPORT_DIR
+
+            bars: dict = {}
+            bench = None
+            wanted = set(self._symbols) | {"SPY"}
+            for sid, members in screener_store.group_by_shard(sorted(wanted)).items():
+                if self._cancel:
+                    return
+                shard = screener_store.load_shard(sid)
+                for symbol in members:
+                    frame = shard["bars"].get(symbol)
+                    if frame is None or frame.empty:
+                        continue
+                    if symbol == "SPY":
+                        bench = frame["Close"]
+                    else:
+                        bars[symbol] = frame
+            if not bars:
+                self.failed.emit("No cached bars — run Scan Universe first.")
+                return
+
+            sweep = UniverseSweep(
+                load_config(),
+                pit=PointInTimeStore(APP_SUPPORT_DIR / "intel"))
+            _features, cards, report = sweep.run(
+                bars, benchmark_close=bench, sector_by_symbol=self._sectors,
+                cancel=lambda: self._cancel)
+            scores = {c.symbol: c.total for c in cards}
+            self.finished_ok.emit(scores, {c.symbol: c for c in cards},
+                                  report.summary())
+        except SweepCancelled:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Intel scoring failed")
+            self.failed.emit(str(exc))
+
+
 class EnrichWorker(QThread):
     """Fills company profiles for `symbols` (already prioritized by caller)."""
 
@@ -616,6 +676,8 @@ class ScreenerTab(QWidget):
         self._enrich_worker: EnrichWorker | None = None
         self._preview_worker: PreviewWorker | None = None
         self._live_worker: LiveRefreshWorker | None = None
+        self._intel_worker: IntelScoreWorker | None = None
+        self._intel_cards: dict = {}
         self._preview_generation = 0
         self._pending_preview: tuple[str, str] | None = None
         self._last_enrich_refresh = 0.0
@@ -638,6 +700,7 @@ class ScreenerTab(QWidget):
             age_min = (time.time() - saved_at) / 60
             self._set_status(f"Loaded cached scan ({len(cached):,} stocks, "
                              f"{age_min:.0f}m old). Rescan to refresh.")
+            self._load_persisted_intel_scores()
         else:
             self._set_status("No scan yet — press Scan Universe to build the table.")
 
@@ -689,6 +752,14 @@ class ScreenerTab(QWidget):
         export_btn.setMenu(menu)
         bar.addWidget(export_btn)
 
+        self.intel_btn = QPushButton("🧠 Intel")
+        self.intel_btn.setToolTip(
+            "Compute the multi-pillar intelligence score for every scanned "
+            "stock from cached data (no downloads). Runs automatically after "
+            "a scan; press to re-score on demand.")
+        self.intel_btn.clicked.connect(self._start_intel_scoring)
+        bar.addWidget(self.intel_btn)
+
         self.live_btn = QPushButton("🔴 Live")
         self.live_btn.setCheckable(True)
         self.live_btn.setObjectName("toggleBtn")
@@ -739,6 +810,14 @@ class ScreenerTab(QWidget):
         self.stats_label.setStyleSheet(theme.hint_label_style())
         self.stats_label.setWordWrap(True)
         center_col.addWidget(self.stats_label)
+
+        # The intel "why" bar: one line of top score drivers for the selected
+        # row; hover for the full contribution tree.
+        self.intel_explain = QLabel("")
+        self.intel_explain.setStyleSheet(theme.hint_label_style())
+        self.intel_explain.setWordWrap(True)
+        self.intel_explain.setVisible(False)
+        center_col.addWidget(self.intel_explain)
 
         self.model = SnapshotModel(self)
         self.table = QTableView()
@@ -1059,6 +1138,7 @@ class ScreenerTab(QWidget):
         self._set_status(f"Scan complete: {len(table):,} stocks. "
                          "Loading company data in the background…")
         self._start_enrich()
+        self._start_intel_scoring()
 
     def _on_scan_failed(self, message: str):
         self._scan_finished_ui()
@@ -1138,6 +1218,89 @@ class ScreenerTab(QWidget):
         if len(common):
             snap_i.loc[common, cols] = mini_i.loc[common, cols]
         self._snapshot = snap_i.reset_index()
+
+    # ---- intel scoring ---------------------------------------------------------
+
+    def _start_intel_scoring(self):
+        if self._snapshot is None or self._snapshot.empty:
+            self._set_status("Nothing to score — run Scan Universe first.")
+            return
+        if self._intel_worker is not None and self._intel_worker.isRunning():
+            return
+        symbols = self._snapshot["symbol"].tolist()
+        sectors = {}
+        if "sector" in self._snapshot.columns:
+            sectors = {row.symbol: row.sector
+                       for row in self._snapshot[["symbol", "sector"]].itertuples()
+                       if isinstance(row.sector, str) and row.sector}
+        self.intel_btn.setEnabled(False)
+        self._set_status(f"Intel: scoring {len(symbols):,} stocks from cache…")
+        self._intel_worker = IntelScoreWorker(symbols, sectors, self)
+        self._intel_worker.finished_ok.connect(self._on_intel_done)
+        self._intel_worker.failed.connect(self._on_intel_failed)
+        self._intel_worker.finished.connect(lambda: self.intel_btn.setEnabled(True))
+        self._intel_worker.start()
+
+    def _on_intel_done(self, scores: dict, cards: dict, summary: str):
+        self._intel_cards = cards
+        self._merge_intel_scores(scores)
+        self._refresh_view_preserving()
+        self._set_status(f"Intel: {summary}")
+
+    def _on_intel_failed(self, message: str):
+        self._set_status(f"Intel scoring failed: {message}")
+
+    def _merge_intel_scores(self, scores: dict):
+        if self._snapshot is None:
+            return
+        self._snapshot["intel_score"] = [
+            scores.get(sym, float("nan")) for sym in self._snapshot["symbol"]]
+
+    def _load_persisted_intel_scores(self):
+        """Cheap startup path: merge the most recent persisted sweep's scores
+        (full cards need a fresh sweep; pillar points still power the bar)."""
+        try:
+            from datetime import date
+
+            from app.intel.data.pit import PointInTimeStore
+            from app.storage import APP_SUPPORT_DIR
+
+            pit = PointInTimeStore(APP_SUPPORT_DIR / "intel")
+            frame = pit.as_of("scores", date.today(), key="composite")
+            if frame is None or "intel_score" not in frame.columns:
+                return
+            self._merge_intel_scores(frame["intel_score"].to_dict())
+            self._intel_pillar_points = frame  # pts_* columns for the bar
+            self._refresh_view()
+        except Exception:  # noqa: BLE001 — scores are a bonus, never a blocker
+            log.exception("Couldn't load persisted intel scores")
+
+    def _update_intel_explain(self, symbol: str | None):
+        if not symbol:
+            self.intel_explain.setVisible(False)
+            return
+        card = self._intel_cards.get(symbol)
+        if card is not None:
+            self.intel_explain.setText(
+                f"🧠 {symbol} intel {card.total:.0f} — {card.top_drivers()}")
+            self.intel_explain.setToolTip(f"<pre>{card.explain()}</pre>")
+            self.intel_explain.setVisible(True)
+            return
+        pillars = getattr(self, "_intel_pillar_points", None)
+        if pillars is not None and symbol in pillars.index:
+            row = pillars.loc[symbol]
+            parts = [f"{col[4:]} {row[col]:+.1f}" for col in pillars.columns
+                     if col.startswith("pts_") and math.isfinite(row[col])]
+            score = row.get("intel_score", float("nan"))
+            if math.isfinite(score):
+                self.intel_explain.setText(
+                    f"🧠 {symbol} intel {score:.0f} (persisted) — "
+                    + " · ".join(parts)
+                    + "  ·  press 🧠 Intel for the full breakdown")
+                self.intel_explain.setToolTip("")
+                self.intel_explain.setVisible(True)
+                return
+        self.intel_explain.setVisible(False)
 
     def _refresh_view_preserving(self):
         """Re-run the filter/sort/view but keep the user's scroll position and
@@ -1261,6 +1424,7 @@ class ScreenerTab(QWidget):
 
     def _on_selection(self, _selected, _deselected):
         symbols = self._selected_symbols()
+        self._update_intel_explain(symbols[0] if symbols else None)
         if symbols:
             self._request_preview(symbols[0], self.preview.timeframe)
 
@@ -1521,5 +1685,8 @@ class ScreenerTab(QWidget):
             self._scan_worker.cancel()
             self._scan_worker.wait(10_000)
         self._stop_enrich()
+        if self._intel_worker is not None and self._intel_worker.isRunning():
+            self._intel_worker.cancel()
+            self._intel_worker.wait(30_000)
         if self._preview_worker is not None and self._preview_worker.isRunning():
             self._preview_worker.wait(5_000)

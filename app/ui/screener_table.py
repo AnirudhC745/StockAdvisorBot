@@ -113,6 +113,10 @@ COLUMNS: list[ColumnSpec] = [
                tooltip="Composite technical read (score ≥70 BUY, ≤30 SELL)"),
     ColumnSpec("score", "Score", lambda v: _fmt_num(v, 0), color=_score_color,
                tooltip="Deterministic 0-100 technical score"),
+    ColumnSpec("intel_score", "Intel", lambda v: _fmt_num(v, 0), color=_score_color,
+               tooltip="Multi-pillar intelligence score (technical, structure, "
+                       "trend/RS, volume, patterns) — cross-sectional, 50 = "
+                       "market median. Select a row for the WHY below the table."),
     ColumnSpec("recommendation", "Analysts", _fmt_text, numeric=False,
                tooltip="Yahoo analyst consensus (needs company data)"),
     ColumnSpec("news_count", "News 7d", lambda v: _fmt_num(v, 0),

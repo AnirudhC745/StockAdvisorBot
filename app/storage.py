@@ -17,6 +17,14 @@ DEFAULT_SETTINGS = {
     # When True, the trend-crossover check also sweeps the whole US market
     # (via the screener's cached universe bars), not just holdings/watchlist.
     "scan_universe": False,
+    # --- Intel-score alerts (platform M8) ---
+    # Alert when a holdings/watchlist symbol's multi-pillar intel score
+    # crosses the enter threshold for `persistence` consecutive checks
+    # (hysteresis: no exit alert until it falls to the exit threshold).
+    "intel_alerts_enabled": False,
+    "intel_enter_score": 80.0,
+    "intel_exit_score": 70.0,
+    "intel_min_persistence": 2,
     "rsi_window": 14,
     "rsi_oversold": 30,
     "rsi_overbought": 70,
@@ -56,6 +64,7 @@ DEFAULT_STATE = {
     "alert_history": [],  # [{timestamp, symbol, strategy, action, message}, ...]
     "last_strategy_state": {},  # {"SYMBOL:strategy": "state"} for edge-triggering
     "last_universe_scan_ts": 0.0,  # unix ts of the last market-wide crossover sweep
+    "intel_signal_state": {},  # {symbol: {position, streak}} — SignalPolicy hysteresis
     # Finnhub API key for the news engine. Stored here (local app-support dir),
     # never hardcoded in source, so it isn't committed anywhere.
     "finnhub_api_key": "",
