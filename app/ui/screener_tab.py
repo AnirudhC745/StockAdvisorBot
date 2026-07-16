@@ -143,8 +143,10 @@ class LiveRefreshWorker(QThread):
 
 class IntelScoreWorker(QThread):
     """Runs a full intel sweep (all pillar engines + composite scoring) over
-    the CACHED bar store — zero network. Emits the per-symbol scores, the
-    full score cards (for the explain bar), and the report summary."""
+    the CACHED bar store. Network use is near zero: bars/profiles/news come
+    from existing caches; only the earnings calendar fetches — watchlist
+    symbols only, behind a 24h TTL disk cache (second run same day = 0
+    calls). Emits per-symbol scores, full cards, and the report summary."""
 
     finished_ok = Signal(object, object, str)   # scores: {sym: float}, cards: {sym: ScoreCard}, summary
     failed = Signal(str)
@@ -190,7 +192,28 @@ class IntelScoreWorker(QThread):
             import pandas as _pd
             from app.intel.features.news import signals_from_history
             from app.storage import load_state as _load_state
-            news_payload = signals_from_history(_load_state(), _pd.Timestamp.now())
+            state = _load_state()
+            news_payload = signals_from_history(state, _pd.Timestamp.now())
+
+            # Fundamentals from the enrichment worker's own profile cache —
+            # free; staleness-gated (fossil ratios are not coverage).
+            from app.intel.features.fundamentals import profiles_payload
+            fundamentals_payload = profiles_payload(
+                screener_store.load_profiles(), list(bars))
+
+            # Earnings calendar/surprises: WATCHLIST ONLY, 24h TTL cache,
+            # budget-capped — a handful of quick calls once per day.
+            from app.intel.data.cache import TTLCache
+            from app.intel.data.providers.budget import RateBudget
+            from app.intel.features.earnings import fetch_earnings_payload
+            from app.screener.providers import get_provider
+            from app.storage import watchlist_symbols
+            plan = [s for s in watchlist_symbols(state) if s in bars]
+            earnings_payload, _unfetched = fetch_earnings_payload(
+                plan, get_provider(),
+                cache=TTLCache(root=APP_SUPPORT_DIR / "intel" / "raw-cache"),
+                budget=RateBudget(calls_per_minute=30),
+                cancel=lambda: self._cancel)
 
             sweep = UniverseSweep(
                 load_config(),
@@ -198,6 +221,7 @@ class IntelScoreWorker(QThread):
             _features, cards, report = sweep.run(
                 bars, benchmark_close=bench, sector_by_symbol=self._sectors,
                 news_signals=news_payload,
+                fundamentals=fundamentals_payload, earnings=earnings_payload,
                 cancel=lambda: self._cancel)
             scores = {c.symbol: c.total for c in cards}
             self.finished_ok.emit(scores, {c.symbol: c for c in cards},

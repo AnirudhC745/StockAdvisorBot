@@ -54,6 +54,12 @@ class SweepContext:
     #: list was scanned and is quiet — that is data; a symbol ABSENT was
     #: never covered and must stay NaN, never zero.
     news_signals: Mapping[str, list] | None = None
+    #: symbol -> cached company-profile dict (fundamentals pillar).
+    #: Coverage = fresh successful profile; stale/failed = absent = NaN.
+    fundamentals: Mapping[str, dict] | None = None
+    #: symbol -> {"next_report", "surprises"} (earnings pillar), fetched
+    #: orchestration-side behind a 24h TTL cache.
+    earnings: Mapping[str, dict] | None = None
 
 
 @dataclass(frozen=True, eq=False)

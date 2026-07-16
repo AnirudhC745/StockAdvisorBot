@@ -35,7 +35,17 @@ def universe():
                              "timestamp": "2026-07-09T14:00:00"}]
                             if i % 3 == 0 else [])
             for i in range(30)}                       # 30 covered, rest absent
-    return bars, sectors, bench, news
+    fundamentals = {f"EQ{i:03d}": {"pe": 10.0 + i % 30, "price_to_sales": 2.0,
+                                   "market_cap": 1e10, "free_cash_flow": 4e8,
+                                   "profit_margin_pct": 5.0 + i % 20,
+                                   "roe_pct": 8.0 + i % 25, "debt_to_equity": 50.0,
+                                   "revenue_growth_pct": float(i % 40) - 10.0}
+                    for i in range(N_SYMBOLS)}        # full coverage
+    earnings = {f"EQ{i:03d}": {"next_report": "2026-07-30",
+                               "surprises": [{"date": "2026-07-06",
+                                              "surprise_pct": 5.0 if i % 2 else -4.0}]}
+                for i in range(30)}                    # 30 covered, rest absent
+    return bars, sectors, bench, news, fundamentals, earnings
 
 
 @pytest.fixture
@@ -49,11 +59,11 @@ def make_sweep(pit=None, overrides=None):
 
 
 def test_end_to_end_sweep(universe, pit):
-    bars, sectors, bench, news = universe
+    bars, sectors, bench, news, fundamentals, earnings = universe
     progress_msgs = []
     features, cards, report = make_sweep(pit).run(
         bars, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF,
-        news_signals=news,
+        news_signals=news, fundamentals=fundamentals, earnings=earnings,
         progress=lambda d, t, m: progress_msgs.append((d, t, m)))
 
     # Every registered engine contributed its full spec set.
@@ -68,6 +78,8 @@ def test_end_to_end_sweep(universe, pit):
     by_symbol = {c.symbol: c for c in cards}
     assert "news" not in by_symbol["EQ000"].skipped_pillars
     assert "news" in by_symbol["EQ199"].skipped_pillars
+    assert "earnings" in by_symbol["EQ199"].skipped_pillars
+    assert "fundamentals" not in by_symbol["EQ199"].skipped_pillars
 
     # Ranked, explained output: totals are finite, cards render.
     totals = pd.Series({c.symbol: c.total for c in cards})
@@ -85,14 +97,15 @@ def test_end_to_end_sweep(universe, pit):
     for key in engine_registry.keys():
         stored = pit.as_of("features", AS_OF, key=key)
         assert stored is not None
-        assert len(stored) == (30 if key == "news" else N_SYMBOLS)
+        expected_rows = 30 if key in ("news", "earnings") else N_SYMBOLS
+        assert len(stored) == expected_rows
     scores = pit.as_of("scores", AS_OF, key="composite")
     assert scores is not None
     assert scores.loc[best.symbol, "intel_score"] == pytest.approx(best.total)
 
 
 def test_same_day_rerun_is_idempotent(universe, pit):
-    bars, sectors, bench, _news = universe
+    bars, sectors, bench, _news, _fund, _earn = universe
     sweep = make_sweep(pit)
     sweep.run(bars, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF)
     sweep.run(bars, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF)
@@ -101,7 +114,7 @@ def test_same_day_rerun_is_idempotent(universe, pit):
 
 def test_disabling_an_engine_renormalizes_without_code_changes(universe):
     """The acceptance lever: config kills a pillar, scores stay well-formed."""
-    bars, sectors, bench, _news = universe
+    bars, sectors, bench, _news, _fund, _earn = universe
     small = dict(list(bars.items())[:40])
 
     full_features, full_cards, _ = make_sweep().run(
@@ -121,7 +134,7 @@ def test_disabling_an_engine_renormalizes_without_code_changes(universe):
 
 
 def test_engine_failure_skips_not_aborts(universe):
-    bars, sectors, bench, _news = universe
+    bars, sectors, bench, _news, _fund, _earn = universe
     small = dict(list(bars.items())[:10])
 
     class ExplodingEngine:

@@ -98,6 +98,8 @@ class UniverseSweep:
             benchmark_close: pd.Series | None = None,
             sector_by_symbol: Mapping[str, str] | None = None,
             news_signals: Mapping[str, list] | None = None,
+            fundamentals: Mapping[str, dict] | None = None,
+            earnings: Mapping[str, dict] | None = None,
             as_of: pd.Timestamp | None = None,
             progress: ProgressFn | None = None,
             cancel: CancelFn | None = None,
@@ -107,7 +109,8 @@ class UniverseSweep:
         run_id = f"sweep-{as_of.date().isoformat()}-{uuid.uuid4().hex[:8]}"
         ctx = SweepContext(as_of=as_of, benchmark_close=benchmark_close,
                            sector_by_symbol=sector_by_symbol,
-                           news_signals=news_signals)
+                           news_signals=news_signals,
+                           fundamentals=fundamentals, earnings=earnings)
 
         engines = self.enabled_engines()
         frames: list[tuple[str, pd.DataFrame]] = []

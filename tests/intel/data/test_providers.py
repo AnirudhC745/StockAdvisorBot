@@ -190,3 +190,58 @@ def test_legacy_screener_shim_surface():
     assert isinstance(provider, legacy.DataProvider)         # isinstance checks keep working
     with pytest.raises(ValueError, match="Unknown data provider"):
         legacy.get_provider("polygon")
+
+
+# ---- M10 additions: growth fields + earnings fetcher ---------------------------------
+
+def test_yfinance_profile_growth_fields(monkeypatch):
+    import app.intel.data.providers.yfinance_provider as mod
+
+    class FakeTicker:
+        def __init__(self, symbol): ...
+        def get_info(self):
+            return {"revenueGrowth": 0.18, "earningsGrowth": -0.05}
+
+    monkeypatch.setattr(mod.yf, "Ticker", FakeTicker)
+    profile = YFinanceProvider().fetch_profile("X")
+    assert profile["revenue_growth_pct"] == pytest.approx(18.0)
+    assert profile["earnings_growth_pct"] == pytest.approx(-5.0)
+
+
+def test_yfinance_earnings_contract(monkeypatch):
+    import app.intel.data.providers.yfinance_provider as mod
+
+    idx = pd.DatetimeIndex([pd.Timestamp("2026-08-01 16:00"),   # future
+                            pd.Timestamp("2026-07-01 16:00"),   # past, beat
+                            pd.Timestamp("2026-04-01 16:00")])  # past, miss
+    frame = pd.DataFrame({"EPS Estimate": [1.0, 1.0, 1.0],
+                          "Reported EPS": [np.nan, 1.05, 0.9],
+                          "Surprise(%)": [np.nan, 5.0, -10.0]}, index=idx)
+
+    class FakeTicker:
+        def __init__(self, symbol): ...
+        def get_earnings_dates(self, limit=12):
+            return frame
+
+    monkeypatch.setattr(mod.yf, "Ticker", FakeTicker)
+    record = YFinanceProvider().fetch_earnings("X")
+    assert record["next_report"].startswith("2026-08-01")
+    assert [r["surprise_pct"] for r in record["surprises"]] == [5.0, -10.0]  # newest first
+
+
+def test_yfinance_earnings_failure_is_none(monkeypatch):
+    import app.intel.data.providers.yfinance_provider as mod
+
+    class FakeTicker:
+        def __init__(self, symbol): ...
+        def get_earnings_dates(self, limit=12):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(mod.yf, "Ticker", FakeTicker)
+    assert YFinanceProvider().fetch_earnings("X") is None
+
+
+def test_earnings_capability_advertised_and_base_gated():
+    assert Capability.EARNINGS in YFinanceProvider().capabilities()
+    with pytest.raises(DataUnavailable, match="earnings"):
+        MarketDataProvider().fetch_earnings("X")

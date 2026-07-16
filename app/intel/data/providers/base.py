@@ -34,6 +34,9 @@ PROFILE_FIELDS = [
     "roe_pct", "roa_pct", "inst_own_pct", "insider_own_pct",
     "short_float_pct", "float_shares", "shares_outstanding",
     "beta_reported", "recommendation",
+    # Growth rates (added M10 for the fundamentals pillar; cached profiles
+    # fetched before this simply lack them -> NaN until re-enriched).
+    "revenue_growth_pct", "earnings_growth_pct",
 ]
 
 
@@ -94,6 +97,13 @@ class MarketDataProvider:
     def fetch_news(self, symbol: str, lookback_days: int = 7) -> list:
         """Recent Article objects for one symbol, newest first; [] on error."""
         raise self._unsupported(Capability.NEWS, "company news")
+
+    # ---- earnings ----------------------------------------------------------------
+
+    def fetch_earnings(self, symbol: str) -> dict | None:
+        """{"next_report": iso|None, "surprises": [{"date", "surprise_pct"},
+        newest first]} — None on failure (retryable), never fabricated."""
+        raise self._unsupported(Capability.EARNINGS, "earnings calendar/surprises")
 
 
 class ProviderSet:

@@ -38,7 +38,8 @@ class YFinanceProvider(MarketDataProvider):
     chunk_size = 200
 
     def capabilities(self) -> Capability:
-        return Capability.DAILY_BARS | Capability.INTRADAY_BARS | Capability.PROFILES
+        return (Capability.DAILY_BARS | Capability.INTRADAY_BARS
+                | Capability.PROFILES | Capability.EARNINGS)
 
     def fetch_bars(self, symbols: list[str], timeframe: Timeframe = Timeframe.DAILY,
                    period: str = HISTORY_PERIOD) -> dict[str, pd.DataFrame]:
@@ -128,4 +129,29 @@ class YFinanceProvider(MarketDataProvider):
             "shares_outstanding": num(info.get("sharesOutstanding")),
             "beta_reported": num(info.get("beta")),
             "recommendation": info.get("recommendationKey") or None,
+            "revenue_growth_pct": pct(info.get("revenueGrowth")),
+            "earnings_growth_pct": pct(info.get("earningsGrowth")),
         }
+
+    def fetch_earnings(self, symbol: str) -> dict | None:
+        try:
+            frame = yf.Ticker(symbol).get_earnings_dates(limit=12)
+        except Exception:
+            log.debug("Earnings fetch failed for %s", symbol, exc_info=True)
+            return None
+        if frame is None or frame.empty:
+            return None
+        surprise_col = next((c for c in frame.columns if "surprise" in c.lower()),
+                            None)
+        now = pd.Timestamp.now(tz=frame.index.tz) if frame.index.tz is not None \
+            else pd.Timestamp.now()
+        future = [ts for ts in frame.index if ts > now]
+        surprises = []
+        if surprise_col is not None:
+            past = frame[frame.index <= now]
+            for ts, value in past[surprise_col].dropna().items():
+                surprises.append({"date": ts.isoformat(),
+                                  "surprise_pct": float(value)})
+            surprises.sort(key=lambda r: r["date"], reverse=True)
+        return {"next_report": min(future).isoformat() if future else None,
+                "surprises": surprises}
