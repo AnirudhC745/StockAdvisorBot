@@ -1,0 +1,167 @@
+"""Milestone 8 sweep gates: end-to-end over a 200-symbol synthetic
+universe — all five engines, scoring, PIT persistence (idempotent by day),
+config-driven engine toggling, cancellation, report contents."""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from app.intel.core.config import load_config
+from app.intel.data.pit import PointInTimeStore
+from app.intel.features.registry import engine_registry
+from app.intel.orchestration.sweep import SweepCancelled, UniverseSweep
+
+N_SYMBOLS = 200
+AS_OF = pd.Timestamp("2026-07-10")
+
+
+@pytest.fixture(scope="module")
+def universe():
+    rng = np.random.default_rng(42)
+    idx = pd.date_range(end="2026-07-10", periods=400, freq="B", name="Date")
+    bars = {}
+    sectors = {}
+    for i in range(N_SYMBOLS):
+        close = np.maximum(50 + rng.normal(0, 1, 400).cumsum(), 1.0)
+        spread = np.abs(rng.normal(0, 0.5, 400)) + 0.1
+        symbol = f"EQ{i:03d}"
+        bars[symbol] = pd.DataFrame(
+            {"Open": close - 0.1, "High": close + spread, "Low": close - spread,
+             "Close": close, "Volume": 1e6 + rng.integers(0, 5e5, 400)}, index=idx)
+        sectors[symbol] = f"Sector{i % 8}"
+    bench = pd.Series(400 + rng.normal(0, 2, 400).cumsum(), index=idx)
+    return bars, sectors, bench
+
+
+@pytest.fixture
+def pit(tmp_path):
+    return PointInTimeStore(root=tmp_path / "intel")
+
+
+def make_sweep(pit=None, overrides=None):
+    config = load_config(path=None, overrides=overrides)
+    return UniverseSweep(config, pit=pit)
+
+
+def test_end_to_end_sweep(universe, pit):
+    bars, sectors, bench = universe
+    progress_msgs = []
+    features, cards, report = make_sweep(pit).run(
+        bars, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF,
+        progress=lambda d, t, m: progress_msgs.append((d, t, m)))
+
+    # Every registered engine contributed its full spec set.
+    expected_cols = sum(len(e.specs()) for e in engine_registry.values())
+    assert features.shape == (N_SYMBOLS, expected_cols)
+    assert report.symbols_ok == N_SYMBOLS
+    assert len(cards) == N_SYMBOLS
+
+    # Ranked, explained output: totals are finite, cards render.
+    totals = pd.Series({c.symbol: c.total for c in cards})
+    assert totals.notna().all()
+    assert 0 <= totals.min() <= totals.max() <= 100
+    best = max(cards, key=lambda c: c.total)
+    assert best.symbol in best.explain()
+
+    # Report contents: every engine timed, memo stats present, progress ran.
+    assert set(report.engine_timings) == set(engine_registry.keys())
+    assert all(stats["misses"] > 0 for stats in report.engine_memo.values())
+    assert progress_msgs and progress_msgs[-1][2] == "Scoring…"
+
+    # PIT persistence: one features file per engine + composite scores.
+    for key in engine_registry.keys():
+        stored = pit.as_of("features", AS_OF, key=key)
+        assert stored is not None and len(stored) == N_SYMBOLS
+    scores = pit.as_of("scores", AS_OF, key="composite")
+    assert scores is not None
+    assert scores.loc[best.symbol, "intel_score"] == pytest.approx(best.total)
+
+
+def test_same_day_rerun_is_idempotent(universe, pit):
+    bars, sectors, bench = universe
+    sweep = make_sweep(pit)
+    sweep.run(bars, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF)
+    sweep.run(bars, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF)
+    assert pit.dates("scores") == [AS_OF.date()]        # one partition, not two
+
+
+def test_disabling_an_engine_renormalizes_without_code_changes(universe):
+    """The acceptance lever: config kills a pillar, scores stay well-formed."""
+    bars, sectors, bench = universe
+    small = dict(list(bars.items())[:40])
+
+    full_features, full_cards, _ = make_sweep().run(
+        small, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF)
+    cut_features, cut_cards, report = make_sweep(
+        overrides={"engines": {"disabled": ["patterns"]}}).run(
+        small, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF)
+
+    assert any(c.startswith("pat_") for c in full_features.columns)
+    assert not any(c.startswith("pat_") for c in cut_features.columns)
+    assert "patterns" not in report.engine_timings
+
+    cut_card = cut_cards[0]
+    assert all(p.name != "patterns" for p in cut_card.pillars)
+    assert sum(p.weight for p in cut_card.pillars) == pytest.approx(1.0)
+    assert pd.Series([c.total for c in cut_cards]).notna().all()
+
+
+def test_engine_failure_skips_not_aborts(universe):
+    bars, sectors, bench = universe
+    small = dict(list(bars.items())[:10])
+
+    class ExplodingEngine:
+        key = "exploding"
+
+        def specs(self):
+            return ()
+
+        def compute(self, ctx, bars):
+            raise RuntimeError("boom")
+
+    engines = tuple(engine_registry.values()) + (ExplodingEngine(),)
+    config = load_config(path=None)
+    features, cards, report = UniverseSweep(config, engines=engines).run(
+        small, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF)
+    assert ("exploding", "RuntimeError: boom") in report.skipped_engines
+    assert len(cards) == 10                             # everyone else scored
+
+
+def test_cancellation(universe):
+    bars, *_ = universe
+    with pytest.raises(SweepCancelled):
+        make_sweep().run(dict(list(bars.items())[:5]), as_of=AS_OF,
+                         cancel=lambda: True)
+
+
+def test_empty_universe():
+    features, cards, report = make_sweep().run({}, as_of=AS_OF)
+    assert features.empty and cards == [] and report.symbols_ok == 0
+
+
+@pytest.mark.perf
+def test_full_sweep_five_thousand_within_budget():
+    """M8 acceptance: ALL engines + scoring over 5k symbols within the
+    ARCHITECTURE §12 budget (60s engines + 5s scoring, +10s slack)."""
+    import time
+
+    rng = np.random.default_rng(8)
+    idx = pd.date_range(end="2026-07-10", periods=560, freq="B", name="Date")
+    bars, sectors = {}, {}
+    for i in range(5000):
+        close = np.maximum(100 + rng.normal(0, 1, 560).cumsum(), 1.0)
+        spread = np.abs(rng.normal(0, 0.5, 560)) + 0.1
+        symbol = f"S{i:04d}"
+        bars[symbol] = pd.DataFrame(
+            {"Open": close - 0.1, "High": close + spread, "Low": close - spread,
+             "Close": close, "Volume": 1e6 + rng.integers(0, 5e5, 560)}, index=idx)
+        sectors[symbol] = f"Sector{i % 11}"
+    bench = pd.Series(400 + rng.normal(0, 2, 560).cumsum(), index=idx)
+
+    start = time.perf_counter()
+    features, cards, report = make_sweep().run(
+        bars, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF)
+    elapsed = time.perf_counter() - start
+    assert len(cards) == 5000 and report.symbols_ok == 5000
+    assert elapsed < 75.0, f"full 5k sweep took {elapsed:.1f}s (budget 75s)"
+    print(f"\nfull 5k sweep: {elapsed:.1f}s — " + report.summary())
