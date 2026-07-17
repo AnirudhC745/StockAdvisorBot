@@ -144,9 +144,9 @@ class LiveRefreshWorker(QThread):
 class IntelScoreWorker(QThread):
     """Runs a full intel sweep (all pillar engines + composite scoring) over
     the CACHED bar store. Network use is near zero: bars/profiles/news come
-    from existing caches; only the earnings calendar fetches — watchlist
-    symbols only, behind a 24h TTL disk cache (second run same day = 0
-    calls). Emits per-symbol scores, full cards, and the report summary."""
+    from existing caches; only earnings, options chains, and insider filings
+    fetch — watchlist symbols only, behind TTL disk caches (second run same
+    day = 0 calls). Emits per-symbol scores, cards, and the report summary."""
 
     finished_ok = Signal(object, object, str)   # scores: {sym: float}, cards: {sym: ScoreCard}, summary
     failed = Signal(str)
@@ -209,11 +209,30 @@ class IntelScoreWorker(QThread):
             from app.screener.providers import get_provider
             from app.storage import watchlist_symbols
             plan = [s for s in watchlist_symbols(state) if s in bars]
+            raw_cache = TTLCache(root=APP_SUPPORT_DIR / "intel" / "raw-cache")
             earnings_payload, _unfetched = fetch_earnings_payload(
                 plan, get_provider(),
-                cache=TTLCache(root=APP_SUPPORT_DIR / "intel" / "raw-cache"),
+                cache=raw_cache,
                 budget=RateBudget(calls_per_minute=30),
                 cancel=lambda: self._cancel)
+
+            # Options chains (yfinance) + insider filings (Finnhub, only if
+            # keyed): same watchlist-only plan, same TTL-cache/budget shape.
+            from app.intel.core.types import Capability
+            from app.intel.features.insider import fetch_insider_payload
+            from app.intel.features.options import fetch_options_payload
+            options_payload, _ = fetch_options_payload(
+                plan, get_provider(), cache=raw_cache,
+                budget=RateBudget(calls_per_minute=30),
+                cancel=lambda: self._cancel)
+            insider_payload: dict = {}
+            from app.intel.data.providers.finnhub_provider import FinnhubProvider
+            finnhub = FinnhubProvider(api_key=state.get("finnhub_api_key", ""))
+            if Capability.INSIDER in finnhub.capabilities():
+                insider_payload, _ = fetch_insider_payload(
+                    plan, finnhub, cache=raw_cache,
+                    budget=RateBudget(calls_per_minute=30),
+                    cancel=lambda: self._cancel)
 
             sweep = UniverseSweep(
                 load_config(),
@@ -222,6 +241,7 @@ class IntelScoreWorker(QThread):
                 bars, benchmark_close=bench, sector_by_symbol=self._sectors,
                 news_signals=news_payload,
                 fundamentals=fundamentals_payload, earnings=earnings_payload,
+                insider=insider_payload or None, options=options_payload or None,
                 cancel=lambda: self._cancel)
             scores = {c.symbol: c.total for c in cards}
             self.finished_ok.emit(scores, {c.symbol: c for c in cards},
