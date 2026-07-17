@@ -60,6 +60,13 @@ class SweepContext:
     #: symbol -> {"next_report", "surprises"} (earnings pillar), fetched
     #: orchestration-side behind a 24h TTL cache.
     earnings: Mapping[str, dict] | None = None
+    #: symbol -> {"transactions": [...]} insider FILINGS (insider pillar).
+    #: Present-with-empty-list = filings were checked and none exist (data);
+    #: absent = never covered = NaN.
+    insider: Mapping[str, dict] | None = None
+    #: symbol -> one near-expiry chain snapshot {"expiry", "days_to_expiry",
+    #: "calls", "puts"} (options pillar). Chains, never order flow.
+    options: Mapping[str, dict] | None = None
 
 
 @dataclass(frozen=True, eq=False)
