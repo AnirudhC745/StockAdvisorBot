@@ -102,6 +102,7 @@ class UniverseSweep:
             earnings: Mapping[str, dict] | None = None,
             insider: Mapping[str, dict] | None = None,
             options: Mapping[str, dict] | None = None,
+            sector_etf_close: Mapping[str, pd.Series] | None = None,
             as_of: pd.Timestamp | None = None,
             progress: ProgressFn | None = None,
             cancel: CancelFn | None = None,
@@ -113,7 +114,8 @@ class UniverseSweep:
                            sector_by_symbol=sector_by_symbol,
                            news_signals=news_signals,
                            fundamentals=fundamentals, earnings=earnings,
-                           insider=insider, options=options)
+                           insider=insider, options=options,
+                           sector_etf_close=sector_etf_close)
 
         engines = self.enabled_engines()
         frames: list[tuple[str, pd.DataFrame]] = []

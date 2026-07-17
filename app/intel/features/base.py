@@ -67,6 +67,9 @@ class SweepContext:
     #: symbol -> one near-expiry chain snapshot {"expiry", "days_to_expiry",
     #: "calls", "puts"} (options pillar). Chains, never order flow.
     options: Mapping[str, dict] | None = None
+    #: sector name -> sector-ETF close series (macro pillar). Sectors absent
+    #: here get NaN rotation features — never ranked on invented strength.
+    sector_etf_close: Mapping[str, pd.Series] | None = None
 
 
 @dataclass(frozen=True, eq=False)

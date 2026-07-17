@@ -10,6 +10,7 @@ from app.intel.features import (  # noqa: F401  (imports ARE the registration)
     earnings,
     fundamentals,
     insider,
+    macro,
     news,
     options,
     patterns,

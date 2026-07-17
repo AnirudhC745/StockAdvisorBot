@@ -54,7 +54,11 @@ def universe():
     options = {f"EQ{i:03d}": {"expiry": "2026-07-24", "days_to_expiry": 14.0,
                               "calls": chain_side, "puts": chain_side}
                for i in range(30)}                     # 30 covered, rest absent
-    return bars, sectors, bench, news, fundamentals, earnings, insider, options
+    sector_etf = {f"Sector{k}": pd.Series(
+                      100 + np.linspace(0, k - 3.5, 400), index=idx)
+                  for k in range(8)}                   # spread of sector strength
+    return (bars, sectors, bench, news, fundamentals, earnings, insider,
+            options, sector_etf)
 
 
 @pytest.fixture
@@ -68,12 +72,13 @@ def make_sweep(pit=None, overrides=None):
 
 
 def test_end_to_end_sweep(universe, pit):
-    bars, sectors, bench, news, fundamentals, earnings, insider, options = universe
+    (bars, sectors, bench, news, fundamentals, earnings, insider, options,
+     sector_etf) = universe
     progress_msgs = []
     features, cards, report = make_sweep(pit).run(
         bars, benchmark_close=bench, sector_by_symbol=sectors, as_of=AS_OF,
         news_signals=news, fundamentals=fundamentals, earnings=earnings,
-        insider=insider, options=options,
+        insider=insider, options=options, sector_etf_close=sector_etf,
         progress=lambda d, t, m: progress_msgs.append((d, t, m)))
 
     # Every registered engine contributed its full spec set.
@@ -92,6 +97,10 @@ def test_end_to_end_sweep(universe, pit):
     assert "insider" in by_symbol["EQ199"].skipped_pillars
     assert "fundamentals" not in by_symbol["EQ199"].skipped_pillars
     assert "insider" not in by_symbol["EQ001"].skipped_pillars
+
+    # M12 acceptance: the macro pillar contributes to explanations (sector
+    # rotation is scored; weather features ride along contextually).
+    assert any(p.name == "macro" for p in by_symbol["EQ000"].pillars)
 
     # Ranked, explained output: totals are finite, cards render.
     totals = pd.Series({c.symbol: c.total for c in cards})
