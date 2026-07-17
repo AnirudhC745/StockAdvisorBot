@@ -47,6 +47,8 @@ class SweepReport:
     engine_memo: Mapping[str, dict]
     skipped_engines: tuple[tuple[str, str], ...] = field(default=())
     failures: tuple[FailureRecord, ...] = field(default=())
+    #: set when a meta-model scored this sweep (shadow or blended)
+    ml_model_id: str | None = None
 
     def summary(self) -> str:
         timing = ", ".join(f"{k} {v:.1f}s" for k, v in self.engine_timings.items())
@@ -66,11 +68,16 @@ class UniverseSweep:
     def __init__(self, config: IntelConfig,
                  engines: tuple[FeatureEngine, ...] | None = None,
                  pit: PointInTimeStore | None = None,
-                 clock: Clock | None = None):
+                 clock: Clock | None = None,
+                 ml_model=None):
         self._config = config
         self._engines = engines
         self._pit = pit
         self._clock = clock or SystemClock()
+        #: an app.intel.scoring.ml.model.MetaModel, or None. With a model,
+        #: every sweep scores it in SHADOW (persisted, never user-facing);
+        #: cards blend only when scoring.ml_blend_weight > 0 (D6).
+        self._ml_model = ml_model
 
     # ---- engine selection -------------------------------------------------------
 
@@ -155,6 +162,18 @@ class UniverseSweep:
         scorer = CompositeScorer(self._config, feature_registry.all_specs())
         cards = scorer.score(features, as_of=as_of)
 
+        ml_probs = None
+        if self._ml_model is not None and not features.empty:
+            try:
+                ml_probs = self._ml_model.predict_proba(features)
+            except Exception:  # noqa: BLE001 — shadow scoring never sinks a sweep
+                log.exception("meta-model shadow scoring failed")
+        blend_w = self._config.scoring.ml_blend_weight
+        if ml_probs is not None and blend_w > 0:
+            from app.intel.scoring.ml.model import blend_cards
+            cards = blend_cards(cards, ml_probs, self._ml_model, blend_w,
+                                features)
+
         if self._pit is not None and not features.empty:
             for engine_key, frame_obj in frames:
                 self._pit.append(frame_obj, dataset="features",
@@ -164,6 +183,13 @@ class UniverseSweep:
                                                  name="symbol"))
             self._pit.append(scores, dataset="scores", as_of=as_of,
                              key="composite")
+            if ml_probs is not None:
+                shadow = pd.DataFrame(
+                    {"ml_prob": ml_probs,
+                     "ml_score": ml_probs * 100.0}).astype("float32")
+                shadow.index.name = "symbol"
+                self._pit.append(shadow, dataset="scores", as_of=as_of,
+                                 key="ml_shadow")
 
         report = SweepReport(
             run_id=run_id,
@@ -175,6 +201,9 @@ class UniverseSweep:
             engine_memo=memo,
             skipped_engines=tuple(skipped),
             failures=tuple(failures),
+            ml_model_id=(self._ml_model.model_id
+                         if self._ml_model is not None and ml_probs is not None
+                         else None),
         )
         log.info(report.summary())
         return features, cards, report

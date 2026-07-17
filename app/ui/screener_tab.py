@@ -240,9 +240,22 @@ class IntelScoreWorker(QThread):
             sector_etf_payload = fetch_sector_etf_payload(
                 get_provider(), cache=raw_cache)
 
+            # Meta-model: newest artifact scores every sweep in SHADOW
+            # (persisted beside rule scores); user-facing totals blend only
+            # when scoring.ml_blend_weight is raised above 0 in intel.toml.
+            ml_model = None
+            try:
+                from app.intel.scoring.ml.model import load_model
+                ml_model = load_model(APP_SUPPORT_DIR / "intel")
+            except FileNotFoundError:
+                pass                       # no artifact trained yet — rules only
+            except Exception:  # noqa: BLE001 — a bad artifact never blocks scoring
+                log.exception("meta-model artifact failed to load")
+
             sweep = UniverseSweep(
                 load_config(),
-                pit=PointInTimeStore(APP_SUPPORT_DIR / "intel"))
+                pit=PointInTimeStore(APP_SUPPORT_DIR / "intel"),
+                ml_model=ml_model)
             _features, cards, report = sweep.run(
                 bars, benchmark_close=bench, sector_by_symbol=self._sectors,
                 news_signals=news_payload,
