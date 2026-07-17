@@ -47,10 +47,23 @@ class CompositeScorer:
         directed = self._directed_z(features)
         by_pillar = self._pillar_columns(directed.columns)
 
+        # M17: per-symbol pandas `.loc` row access was the sweep's second
+        # hot spot (≈3s/1k symbols). Hoist both frames to positional numpy
+        # ONCE; the per-symbol loop below touches only array slices.
+        directed_np = directed.to_numpy(dtype=float)
+        raw_np = features.to_numpy(dtype=float)
+        raw_col = {name: i for i, name in enumerate(features.columns)}
+        pillar_layout = {
+            pillar: (keys,
+                     np.array([directed.columns.get_loc(k) for k in keys]),
+                     np.array([raw_col[k] for k in keys]))
+            for pillar, keys in by_pillar.items()
+        }
+
         cards: list[ScoreCard] = []
-        for symbol in features.index:
-            cards.append(self._score_symbol(symbol, features, directed,
-                                            by_pillar, as_of))
+        for row, symbol in enumerate(features.index):
+            cards.append(self._score_symbol(symbol, row, directed_np, raw_np,
+                                            pillar_layout, as_of))
         return cards
 
     # ---- internals --------------------------------------------------------------
@@ -75,35 +88,39 @@ class CompositeScorer:
                 by_pillar.setdefault(pillar, []).append(key)
         return by_pillar
 
-    def _score_symbol(self, symbol, features, directed, by_pillar, as_of) -> ScoreCard:
-        available: dict[str, tuple[list[str], pd.Series]] = {}
-        for pillar, keys in by_pillar.items():
-            row = directed.loc[symbol, keys]
-            live = row.dropna()
-            if not live.empty:
-                available[pillar] = (list(live.index), live)
+    def _score_symbol(self, symbol, row, directed_np, raw_np, pillar_layout,
+                      as_of) -> ScoreCard:
+        available: dict[str, tuple[list[str], list[float], list[float]]] = {}
+        for pillar, (keys, dpos, rpos) in pillar_layout.items():
+            values = directed_np[row, dpos]
+            mask = ~np.isnan(values)
+            if mask.any():
+                live_keys = [k for k, ok in zip(keys, mask) if ok]
+                available[pillar] = (live_keys,
+                                     values[mask].tolist(),
+                                     raw_np[row, rpos[mask]].tolist())
 
-        skipped = tuple(sorted(set(by_pillar) - set(available)))
+        skipped = tuple(sorted(set(pillar_layout) - set(available)))
         weight_sum = sum(self._weights[p] for p in available)
         pillars: list[Contribution] = []
         composite_z = 0.0
 
-        for pillar, (keys, live) in sorted(available.items()):
+        for pillar, (keys, values, raws) in sorted(available.items()):
             eff_weight = self._weights[pillar] / weight_sum
-            per_feature_weight = eff_weight / len(live)
+            per_feature_weight = eff_weight / len(values)
             children = tuple(
                 Contribution(
                     name=key,
                     weight=per_feature_weight,
-                    points=float(live[key]) * per_feature_weight * SCALE,
-                    raw=_finite_or_none(features.loc[symbol, key]),
-                    normalized=float(live[key]),
+                    points=value * per_feature_weight * SCALE,
+                    raw=(raw if math.isfinite(raw) else None),
+                    normalized=value,
                 )
-                for key in keys if key in live.index)
+                for key, value, raw in zip(keys, values, raws))
             pillar_points = sum(c.points for c in children)
             pillars.append(Contribution(name=pillar, weight=eff_weight,
                                         points=pillar_points, children=children))
-            composite_z += float(live.mean()) * eff_weight
+            composite_z += (sum(values) / len(values)) * eff_weight
 
         total_unclipped = CENTER + SCALE * composite_z if available else math.nan
         total = (float(np.clip(total_unclipped, 0.0, 100.0))
@@ -113,9 +130,3 @@ class CompositeScorer:
                          pillars=tuple(pillars), skipped_pillars=skipped)
 
 
-def _finite_or_none(value) -> float | None:
-    try:
-        value = float(value)
-    except (TypeError, ValueError):
-        return None
-    return value if math.isfinite(value) else None

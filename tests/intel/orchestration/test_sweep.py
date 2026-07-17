@@ -190,8 +190,9 @@ def test_empty_universe():
 
 @pytest.mark.perf
 def test_full_sweep_five_thousand_within_budget():
-    """M8 acceptance: ALL engines + scoring over 5k symbols within the
-    ARCHITECTURE §12 budget (60s engines + 5s scoring, +10s slack)."""
+    """M8 acceptance, budget RE-TIGHTENED in M17 (ADR 0017): the shared
+    process pool + vectorized scorer brought 5k from ~60s to ~35s, so the
+    gate drops from 75s to 50s (measured + ~40% headroom)."""
     import time
 
     rng = np.random.default_rng(8)
@@ -213,5 +214,5 @@ def test_full_sweep_five_thousand_within_budget():
     elapsed = time.perf_counter() - start
     assert len(cards) == 5000 and report.symbols_ok == 5000
     assert ("news", "no data payload/coverage") in report.skipped_engines
-    assert elapsed < 75.0, f"full 5k sweep took {elapsed:.1f}s (budget 75s)"
+    assert elapsed < 50.0, f"full 5k sweep took {elapsed:.1f}s (budget 50s)"
     print(f"\nfull 5k sweep: {elapsed:.1f}s — " + report.summary())

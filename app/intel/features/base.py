@@ -14,12 +14,38 @@ import os
 from collections import OrderedDict
 from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 
 import pandas as pd
 
 from app.intel.core.errors import FailureRecord
 from app.intel.core.types import Capability, Pillar
+
+# One process pool shared by every engine (M17): macOS spawn-starts workers
+# in ~hundreds of ms each, so a per-engine `with ProcessPoolExecutor(...)`
+# paid worker spawn + teardown ONCE PER ENGINE PER SWEEP — profiling showed
+# that lifecycle dwarfing the actual compute. The pool is created lazily,
+# reused across engines and sweeps, and replaced if it breaks.
+_POOL: ProcessPoolExecutor | None = None
+_POOL_WORKERS: int = 0
+
+
+def shared_pool(max_workers: int) -> ProcessPoolExecutor:
+    global _POOL, _POOL_WORKERS
+    if _POOL is None or _POOL_WORKERS != max_workers:
+        if _POOL is not None:
+            _POOL.shutdown(wait=False, cancel_futures=True)
+        _POOL = ProcessPoolExecutor(max_workers=max_workers)
+        _POOL_WORKERS = max_workers
+    return _POOL
+
+
+def _discard_pool() -> None:
+    global _POOL
+    if _POOL is not None:
+        _POOL.shutdown(wait=False, cancel_futures=True)
+    _POOL = None
 
 
 @dataclass(frozen=True)
@@ -218,11 +244,14 @@ class PerSymbolBarEngine(FeatureEngine):
         rows: dict[str, dict[str, float]] = {}
         errors: list[tuple[str, str]] = []
         try:
-            with ProcessPoolExecutor(max_workers=self._workers()) as pool:
-                for chunk_rows, chunk_errors in pool.map(
-                        fn, chunks, [payload] * len(chunks)):
-                    rows.update(chunk_rows)
-                    errors.extend(chunk_errors)
+            pool = shared_pool(self._workers())
+            for chunk_rows, chunk_errors in pool.map(
+                    fn, chunks, [payload] * len(chunks)):
+                rows.update(chunk_rows)
+                errors.extend(chunk_errors)
+        except BrokenProcessPool:
+            _discard_pool()               # poisoned pool: replace, run serial
+            return fn(items, payload)
         except Exception:  # noqa: BLE001 — pool failure (sandbox, spawn) -> serial fallback
             return fn(items, payload)
         return rows, errors
