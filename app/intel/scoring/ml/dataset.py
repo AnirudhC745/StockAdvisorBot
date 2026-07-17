@@ -281,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pit-root", type=Path,
                         default=APP_SUPPORT_DIR / "intel")
     parser.add_argument("--bars-root", type=Path,
-                        default=APP_SUPPORT_DIR / "bars")
+                        default=APP_SUPPORT_DIR / "screener" / "bars")
     parser.add_argument("--symbols", type=str, default="",
                         help="comma-separated subset (default: every "
                              "symbol in the newest PIT partition)")

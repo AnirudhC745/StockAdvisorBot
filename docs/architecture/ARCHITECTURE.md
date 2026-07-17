@@ -1,8 +1,23 @@
 # Stonks Market Intelligence Platform — Architecture
 
-**Status:** PROPOSED (awaiting roadmap approval)
+**Status:** AS BUILT — all 18 milestones delivered (2026-07-16), ADRs 0001–0018
 **Author:** Lead Architect session, 2026-07-15
 **Companion doc:** [ROADMAP.md](ROADMAP.md)
+
+**As-built deviations from the proposal** (each recorded in its ADR):
+
+- `orchestration/dag.py` and `parallel.py` were never created — no engine
+  ever declared a dependency, so registry order remains the topological
+  order (ADR 0008). The seam stays open.
+- FRED / MACRO_SERIES provider unbuilt by choice; the capability exists,
+  nothing advertises it, and the ProviderSet routing test uses it as the
+  unrouted probe (ADR 0012).
+- Options iv_rank deferred until the PIT store accrues its own IV history
+  (ADR 0011). The options pillar is fully contextual (weight reserved).
+- Engine process pools were consolidated into ONE shared executor and the
+  5k perf budget re-tightened 75s → 50s (measured 34.6s, ADR 0017).
+- Sector/exchange categorical dtypes were never needed — the feature
+  frame is purely numeric float32 (ADR 0017 audit).
 
 ---
 
@@ -563,13 +578,14 @@ tracked per-run in SweepReports):
 
 | Stage | Budget (5k symbols, daily bars, warm cache) |
 |---|---|
-| technical + trend + volume + structure + patterns | ≤ 60 s total |
-| scoring + explanation | ≤ 5 s |
+| full sweep, all engines + scoring (perf gate) | ≤ 50 s — AS BUILT ADR 0017 (measured 34.6 s) |
+| scoring + explanation | ≤ 5 s (measured ≈1.2 s after vectorization) |
 | full sweep incl. warm-cache IO | ≤ 3 min |
 | cold-cache full sweep | bounded by provider budgets; streamed, flat memory |
 
 Memory: float32 feature frames; shard-streamed bars (never all in RAM —
-existing pattern); categorical dtypes for sector/exchange.
+existing pattern). (Categorical dtypes proved unnecessary — the wide
+frame is purely numeric; ADR 0017.)
 
 ---
 

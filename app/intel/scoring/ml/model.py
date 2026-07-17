@@ -217,12 +217,18 @@ def _calibration_curve(y_true: np.ndarray, prob: np.ndarray,
 # --------------------------------------------------------------------------
 
 def save_model(model: MetaModel, metrics: dict, root: Path) -> Path:
-    """root is the intel dir (the PIT root); artifacts live beside it."""
+    """root is the intel dir (the PIT root); artifacts live beside it.
+    Atomic (tmp + replace, M18 audit): a crash mid-save must never leave a
+    half-written artifact that load_model would trust."""
     target = Path(root) / MODELS_DIRNAME / model.model_id
     target.mkdir(parents=True, exist_ok=True)
-    with open(target / "model.pkl", "wb") as fh:
+    tmp = target / "model.pkl.tmp"
+    with open(tmp, "wb") as fh:
         pickle.dump(model, fh, protocol=pickle.HIGHEST_PROTOCOL)
-    (target / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    tmp.replace(target / "model.pkl")
+    tmp_json = target / "metrics.json.tmp"
+    tmp_json.write_text(json.dumps(metrics, indent=2))
+    tmp_json.replace(target / "metrics.json")
     return target
 
 
