@@ -134,29 +134,9 @@ def fetch_earnings_payload(plan: list[str], provider,
                            cache: TTLCache | None = None,
                            budget: RateBudget | None = None,
                            cancel=None) -> tuple[dict[str, dict], list[str]]:
-    """Read-through fetch: cache hits are free; misses spend budget tokens;
-    when the budget dies the unfetched tail is RETURNED, not guessed.
-    -> (payload, unfetched)."""
-    payload: dict[str, dict] = {}
-    remaining = list(plan)
-    for symbol in plan:
-        if cancel is not None and cancel():
-            break
-        if cache is not None:
-            hit = cache.get("earnings", symbol, ttl_seconds=EARNINGS_TTL_SECONDS)
-            if hit is not None:
-                payload[symbol] = hit
-                remaining.remove(symbol)
-                continue
-        if budget is not None and not budget.try_acquire():
-            break
-        try:
-            record = provider.fetch_earnings(symbol)
-        except Exception:  # noqa: BLE001 — one symbol can't kill the plan
-            record = None
-        if record is not None:
-            payload[symbol] = record
-            if cache is not None:
-                cache.put("earnings", symbol, record)
-        remaining.remove(symbol)
-    return payload, remaining
+    """Read-through fetch (see intel.data.fetch): cache hits free, budget
+    exhaustion returns the unfetched tail. -> (payload, unfetched)."""
+    from app.intel.data.fetch import fetch_payload
+    return fetch_payload(plan, provider.fetch_earnings, cache=cache,
+                         namespace="earnings", ttl_seconds=EARNINGS_TTL_SECONDS,
+                         budget=budget, cancel=cancel)
