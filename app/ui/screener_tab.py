@@ -234,6 +234,12 @@ class IntelScoreWorker(QThread):
                     budget=RateBudget(calls_per_minute=30),
                     cancel=lambda: self._cancel)
 
+            # Macro pillar: one batched sector-ETF bars call, 12h TTL —
+            # breadth/regime cost nothing (computed from bars in hand).
+            from app.intel.features.macro import fetch_sector_etf_payload
+            sector_etf_payload = fetch_sector_etf_payload(
+                get_provider(), cache=raw_cache)
+
             sweep = UniverseSweep(
                 load_config(),
                 pit=PointInTimeStore(APP_SUPPORT_DIR / "intel"))
@@ -242,6 +248,7 @@ class IntelScoreWorker(QThread):
                 news_signals=news_payload,
                 fundamentals=fundamentals_payload, earnings=earnings_payload,
                 insider=insider_payload or None, options=options_payload or None,
+                sector_etf_close=sector_etf_payload or None,
                 cancel=lambda: self._cancel)
             scores = {c.symbol: c.total for c in cards}
             self.finished_ok.emit(scores, {c.symbol: c for c in cards},
