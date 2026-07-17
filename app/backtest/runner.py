@@ -11,7 +11,7 @@ import logging
 from app.strategies import ANALYST
 
 from app.backtest import data as bt_data
-from app.backtest.config import NEWS, BacktestConfig
+from app.backtest.config import INTEL, NEWS, BacktestConfig
 from app.backtest.engine import BacktestResult, run_backtest
 from app.backtest.signals import build_symbol_signals
 
@@ -104,10 +104,30 @@ def run(
         raise ValueError(
             "No usable price history. " + " ".join(report.warnings)
         )
+
+    # Intel score-threshold strategy (M15): real PIT score history only —
+    # reconstruction is opt-in offline tooling (see backtest.intel_scores).
+    intel_scores: dict = {}
+    if INTEL in set(cfg.buy_strategies) | set(cfg.sell_strategies):
+        try:
+            from app.backtest.intel_scores import pit_score_history
+            from app.intel.data.pit import PointInTimeStore
+            from app.storage import APP_SUPPORT_DIR
+            intel_scores = pit_score_history(
+                PointInTimeStore(APP_SUPPORT_DIR / "intel"), bars.keys())
+        except Exception:  # noqa: BLE001 — missing history is a warning, not a crash
+            log.exception("intel score history unavailable")
+        if not intel_scores:
+            report.warnings.append(
+                "Intel strategy enabled but no PIT score history exists yet — "
+                "intel signals never fire. Run intel sweeps to accrue history."
+            )
+
     if status:
         status("Computing signals…")
     signals = {
-        sym: build_symbol_signals(sym, df, cfg, news.get(sym))
+        sym: build_symbol_signals(sym, df, cfg, news.get(sym),
+                                  intel_scores.get(sym))
         for sym, df in bars.items()
     }
     if status:

@@ -10,8 +10,12 @@ from dataclasses import asdict, dataclass, field
 from app.strategies import ANALYST, MOVING_AVERAGE, RSI
 
 NEWS = "news"  # strategy id for the news engine inside the backtester
+INTEL = "intel"  # M15: composite intel-score threshold strategy
 
-STRATEGY_IDS = [MOVING_AVERAGE, RSI, NEWS, ANALYST]
+STRATEGY_IDS = [MOVING_AVERAGE, RSI, NEWS, ANALYST, INTEL]
+
+COST_FIXED = "fixed"          # legacy: flat slippage_pct on every fill
+COST_LIQUIDITY = "liquidity"  # M15: spread+slippage bps by liquidity bucket
 
 COMBINE_ANY = "any"          # any enabled strategy fires => trade
 COMBINE_ALL = "all"          # every enabled strategy must agree that day
@@ -38,6 +42,9 @@ class BacktestConfig:
     # --- costs & execution ---
     commission: float = 0.0       # $ per side
     slippage_pct: float = 0.05    # % applied against you on each fill
+    #: "fixed" reproduces every pre-M15 backtest exactly; "liquidity"
+    #: prices each fill by the symbol's trailing dollar-volume bucket.
+    cost_model: str = COST_FIXED
     buy_execution: str = EXEC_NEXT_OPEN
     sell_execution: str = EXEC_NEXT_OPEN
 
@@ -45,7 +52,7 @@ class BacktestConfig:
     buy_strategies: list = field(default_factory=lambda: [MOVING_AVERAGE, RSI])
     combine_mode: str = COMBINE_ANY
     weights: dict = field(default_factory=lambda: {
-        MOVING_AVERAGE: 1.0, RSI: 1.0, NEWS: 1.0, ANALYST: 1.0,
+        MOVING_AVERAGE: 1.0, RSI: 1.0, NEWS: 1.0, ANALYST: 1.0, INTEL: 1.0,
     })
     min_score: float = 1.0        # for COMBINE_WEIGHTED
 
@@ -67,6 +74,12 @@ class BacktestConfig:
     analyst_threshold_pct: float = 10.0
     news_min_importance: int = 70
     news_min_confidence: int = 75
+    # Intel score-threshold strategy (M15): hysteresis mirrors the live
+    # SignalPolicy (enter high, exit lower), edge-triggered like MA.
+    intel_enter_score: float = 80.0
+    intel_exit_score: float = 70.0
+    #: a score older than this many trading days no longer votes
+    intel_max_stale_days: int = 5
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -84,6 +97,8 @@ class BacktestConfig:
             round(self.rsi_oversold, 4), round(self.rsi_overbought, 4),
             round(self.analyst_threshold_pct, 4),
             self.news_min_importance, self.news_min_confidence,
+            round(self.intel_enter_score, 4), round(self.intel_exit_score, 4),
+            self.intel_max_stale_days,
         )
 
     def describe_params(self) -> str:
@@ -98,6 +113,9 @@ class BacktestConfig:
             parts.append(f"News ≥{self.news_min_importance}/{self.news_min_confidence}")
         if ANALYST in set(self.buy_strategies) | set(self.sell_strategies):
             parts.append(f"Analyst ±{self.analyst_threshold_pct:.0f}%")
+        if INTEL in set(self.buy_strategies) | set(self.sell_strategies):
+            parts.append(f"Intel ≥{self.intel_enter_score:.0f}"
+                         f"/≤{self.intel_exit_score:.0f}")
         return " · ".join(parts) or "no strategies"
 
 

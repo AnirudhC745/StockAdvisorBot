@@ -132,7 +132,8 @@ def run_backtest(
         for s in symbols
     }
 
-    slip = cfg.slippage_pct / 100.0
+    from app.backtest.costs import make_slippage_fn
+    slip_fn = make_slippage_fn(cfg, signals)   # "fixed" -> the legacy constant
     cash = cfg.starting_capital
     positions: dict[str, _Position] = {}
     pending: list[dict] = []       # orders decided earlier, filling at next open
@@ -144,7 +145,7 @@ def run_backtest(
     def close_position(symbol: str, price: float, ts, i: int, reasons: list):
         nonlocal cash
         pos = positions.pop(symbol)
-        fill = price * (1 - slip)
+        fill = price * (1 - slip_fn(symbol, ts))
         proceeds = pos.shares * fill - cfg.commission
         cash += proceeds
         cost = pos.shares * pos.entry_price
@@ -170,7 +171,7 @@ def run_backtest(
         else:  # pct of current equity, capped by available cash
             budget = min(cash, equity * cfg.sizing_value / 100.0)
         budget -= cfg.commission
-        fill = price * (1 + slip)
+        fill = price * (1 + slip_fn(symbol, ts))
         if budget < 1.0 or fill <= 0:
             return
         shares = budget / fill

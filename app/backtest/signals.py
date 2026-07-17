@@ -31,11 +31,13 @@ from app.strategies import ANALYST, MOVING_AVERAGE, RSI
 from app.backtest.config import (
     COMBINE_ALL,
     COMBINE_WEIGHTED,
+    INTEL,
     NEWS,
     BacktestConfig,
 )
 
-STRATEGY_SHORT = {MOVING_AVERAGE: "MA", RSI: "RSI", NEWS: "News", ANALYST: "Analyst"}
+STRATEGY_SHORT = {MOVING_AVERAGE: "MA", RSI: "RSI", NEWS: "News",
+                  ANALYST: "Analyst", INTEL: "Intel"}
 
 
 @dataclass
@@ -49,6 +51,9 @@ class SymbolSignals:
     buy: dict = field(default_factory=dict)    # strategy -> bool Series
     sell: dict = field(default_factory=dict)   # strategy -> bool Series
     news_by_day: dict = field(default_factory=dict)  # date -> verdict dict
+    #: intel composite score aligned to the bar calendar (NaN = no fresh
+    #: score that day); None when the strategy has no score history.
+    intel_score: "pd.Series | None" = None
 
 
 def build_symbol_signals(
@@ -56,6 +61,7 @@ def build_symbol_signals(
     bars: pd.DataFrame,
     cfg: BacktestConfig,
     news_signals: dict | None = None,
+    intel_scores: "pd.Series | None" = None,
 ) -> SymbolSignals:
     """Compute every per-day strategy vote for one symbol, fully vectorized."""
     close = bars["Close"]
@@ -97,6 +103,23 @@ def build_symbol_signals(
                 news_sell.loc[ts] = True
 
     never = pd.Series(False, index=idx)
+
+    # Intel score threshold (M15): scores land on their sweep dates and
+    # stay in force for up to `intel_max_stale_days` sessions. Entries and
+    # exits are edge-triggered TRANSITIONS through the hysteresis bounds —
+    # the same semantics as the live SignalPolicy and the MA crossover.
+    intel_buy, intel_sell = never, never
+    aligned = None
+    if intel_scores is not None and len(intel_scores):
+        clean = intel_scores.dropna().sort_index()
+        clean = clean[~clean.index.duplicated(keep="last")]
+        aligned = clean.reindex(idx, method="ffill",
+                                limit=max(0, cfg.intel_max_stale_days))
+        entered = aligned.notna() & (aligned >= cfg.intel_enter_score)
+        exited = aligned.notna() & (aligned <= cfg.intel_exit_score)
+        intel_buy = entered & ~entered.shift(1, fill_value=False)
+        intel_sell = exited & ~exited.shift(1, fill_value=False)
+
     return SymbolSignals(
         symbol=symbol,
         bars=bars,
@@ -108,14 +131,17 @@ def build_symbol_signals(
             RSI: rsi_buy,
             NEWS: news_buy,
             ANALYST: never,  # no historical targets -> strategy skipped
+            INTEL: intel_buy,
         },
         sell={
             MOVING_AVERAGE: cross_down,
             RSI: rsi_sell,
             NEWS: news_sell,
             ANALYST: never,
+            INTEL: intel_sell,
         },
         news_by_day=news_by_day,
+        intel_score=aligned,
     )
 
 
@@ -166,4 +192,14 @@ def firing_reasons(sig: SymbolSignals, strategies: list, ts, side: str,
                 f"News {verdict.get('signal', '')} · {verdict.get('event_type', '')} "
                 f"(imp {verdict.get('importance', 0)})"
             )
+        elif s == INTEL:
+            score = (float(sig.intel_score.loc[ts])
+                     if sig.intel_score is not None
+                     and ts in sig.intel_score.index else float("nan"))
+            if side == "buy":
+                reasons.append(f"Intel score {score:.1f} crossed "
+                               f"≥ {cfg.intel_enter_score:.0f}")
+            else:
+                reasons.append(f"Intel score {score:.1f} fell "
+                               f"≤ {cfg.intel_exit_score:.0f}")
     return reasons

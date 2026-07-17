@@ -55,6 +55,7 @@ from app.backtest.config import (
     COMBINE_WEIGHTED,
     EXEC_CLOSE,
     EXEC_NEXT_OPEN,
+    INTEL,
     NEWS,
     BacktestConfig,
     config_from_settings,
@@ -71,6 +72,7 @@ _STRATEGY_ROWS = [
     (RSI, "RSI oversold / overbought"),
     (NEWS, "News signals (rule-based replay)"),
     (ANALYST, "Analyst price targets"),
+    (INTEL, "Intel score threshold (PIT history)"),
 ]
 
 
