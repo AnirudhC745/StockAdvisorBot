@@ -1,3 +1,4 @@
+import logging
 from datetime import date
 from pathlib import Path
 
@@ -27,6 +28,8 @@ from app.storage import load_state, save_state
 from app.ui import theme
 from app.ui.import_dialog import ImportReviewDialog
 from app.ui.suggest_dialog import SuggestDialog
+
+log = logging.getLogger(__name__)
 
 HOLDING_COLUMNS = ["Symbol", "Shares", "Avg Cost ($)"]
 WATCH_COLUMNS = ["Symbol", "Added Price", "Current Price", "Since Added", "Today", "Added On"]
@@ -197,6 +200,19 @@ class PortfolioTab(QWidget):
         watch_layout.addLayout(add_watch_row)
         layout.addWidget(watch_box, stretch=2)
 
+        # --- Intel paper portfolio (M16, READ-ONLY: the platform's own
+        # suggestion track record — separate store, never your holdings) ---
+        paper_box = QGroupBox("🧠  Intel paper portfolio (read-only)")
+        paper_layout = QVBoxLayout(paper_box)
+        paper_layout.addWidget(_hint(
+            "The intel engine's paper track record — its own simulated book, "
+            "kept separate from your real holdings above."))
+        self.paper_summary = QLabel("No paper track record yet.")
+        self.paper_summary.setWordWrap(True)
+        paper_layout.addWidget(self.paper_summary)
+        layout.addWidget(paper_box)
+        self._refresh_paper_summary()
+
         # --- Autosave status ---
         save_row = QHBoxLayout()
         save_row.addStretch()
@@ -207,6 +223,33 @@ class PortfolioTab(QWidget):
 
         scroll.setWidget(content)
         outer.addWidget(scroll)
+
+    def _refresh_paper_summary(self):
+        """Read-only view of the intel paper book; absent store = quiet."""
+        try:
+            from app.intel.decision.portfolio import PaperPortfolioStore
+            from app.storage import APP_SUPPORT_DIR
+            store = PaperPortfolioStore(APP_SUPPORT_DIR / "intel")
+            if not store.path.exists():
+                self.paper_summary.setText(
+                    "No paper track record yet — it accrues once intel "
+                    "sweeps start proposing.")
+                return
+            state = store.load()
+            positions = state.get("positions", {})
+            history = state.get("equity_history", [])
+            equity = history[-1]["equity"] if history else state.get("cash", 0)
+            lines = [f"Equity ${equity:,.0f} · cash ${state.get('cash', 0):,.0f}"
+                     f" · {len(positions)} open position"
+                     f"{'s' if len(positions) != 1 else ''}"]
+            for symbol, pos in sorted(positions.items()):
+                lines.append(f"  {symbol}: {pos['shares']:g} sh @ "
+                             f"${pos['entry_price']:,.2f} "
+                             f"(since {pos.get('entry_date', '?')})")
+            self.paper_summary.setText("\n".join(lines))
+        except Exception:  # noqa: BLE001 — a bad paper store never breaks the tab
+            log.exception("paper summary failed")
+            self.paper_summary.setText("Paper portfolio unavailable.")
 
     def reload_from_state(self):
         self._loading = True

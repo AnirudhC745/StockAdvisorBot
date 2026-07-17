@@ -124,6 +124,45 @@ class DecisionConfig:
 
 
 @dataclass(frozen=True)
+class RiskConfig:
+    """Paper risk engine (M16). Sizes positions off ATR distance and gates
+    entries behind named, explainable constraints — never touches real
+    holdings."""
+
+    risk_per_trade_pct: float = 0.5    # equity % lost if the ATR stop hits
+    atr_stop_multiple: float = 2.0     # stop distance in ATRs
+    max_position_pct: float = 10.0     # single-position equity cap
+    max_sector_pct: float = 25.0       # per-sector concentration cap
+    max_positions: int = 10
+    max_gross_exposure_pct: float = 100.0   # no leverage by default
+    max_pairwise_corr: float = 0.85    # candidate vs any held symbol
+    corr_lookback_bars: int = 60
+    drawdown_brake_pct: float = 10.0   # halt NEW entries past this drawdown
+
+    def validate(self) -> list[str]:
+        problems = []
+        if not (0.0 < self.risk_per_trade_pct <= 5.0):
+            problems.append("risk.risk_per_trade_pct must be in (0, 5]")
+        if self.atr_stop_multiple <= 0:
+            problems.append("risk.atr_stop_multiple must be > 0")
+        if not (0.0 < self.max_position_pct <= 100.0):
+            problems.append("risk.max_position_pct must be in (0, 100]")
+        if not (0.0 < self.max_sector_pct <= 100.0):
+            problems.append("risk.max_sector_pct must be in (0, 100]")
+        if self.max_positions < 1:
+            problems.append("risk.max_positions must be >= 1")
+        if self.max_gross_exposure_pct <= 0:
+            problems.append("risk.max_gross_exposure_pct must be > 0")
+        if not (0.0 < self.max_pairwise_corr <= 1.0):
+            problems.append("risk.max_pairwise_corr must be in (0, 1]")
+        if self.corr_lookback_bars < 10:
+            problems.append("risk.corr_lookback_bars must be >= 10")
+        if self.drawdown_brake_pct <= 0:
+            problems.append("risk.drawdown_brake_pct must be > 0")
+        return problems
+
+
+@dataclass(frozen=True)
 class RuntimeConfig:
     max_workers: int = 0          # 0 = auto (cores - 2, min 1)
     parallel: bool = True
@@ -147,6 +186,7 @@ class IntelConfig:
     engines: EnginesConfig = field(default_factory=EnginesConfig)
     scoring: ScoringConfig = field(default_factory=ScoringConfig)
     decision: DecisionConfig = field(default_factory=DecisionConfig)
+    risk: RiskConfig = field(default_factory=RiskConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
 
     def validate(self) -> list[str]:
@@ -161,6 +201,7 @@ _SECTIONS: dict[str, type] = {
     "engines": EnginesConfig,
     "scoring": ScoringConfig,
     "decision": DecisionConfig,
+    "risk": RiskConfig,
     "runtime": RuntimeConfig,
 }
 
@@ -297,6 +338,17 @@ macro = 5.0
 enter_score = 80.0                  # idea triggers at/above this (with persistence)
 exit_score = 70.0                   # and releases below this (hysteresis)
 min_persistence = 2
+
+[risk]                              # paper risk engine — never touches real holdings
+risk_per_trade_pct = 0.5            # equity % lost if the ATR stop hits
+atr_stop_multiple = 2.0
+max_position_pct = 10.0
+max_sector_pct = 25.0
+max_positions = 10
+max_gross_exposure_pct = 100.0
+max_pairwise_corr = 0.85
+corr_lookback_bars = 60
+drawdown_brake_pct = 10.0
 
 [runtime]
 max_workers = 0                     # 0 = auto (cpu cores - 2)
