@@ -41,8 +41,10 @@ ML tooling (offline research):
 
 ## Scheduled morning sweep (launchd)
 
-Save as `~/Library/LaunchAgents/com.stonks.intel-sweep.plist`
-(replace `YOURUSER` and the repo path), then
+**Installed on this machine** (2026-07-16) as
+`~/Library/LaunchAgents/com.stonks.intel-sweep.plist` — weekdays 8:30,
+`sweep --notify` then `report --notify`. For a fresh machine, save the
+template below (replace `YOURUSER` and the repo path), then
 `launchctl load ~/Library/LaunchAgents/com.stonks.intel-sweep.plist`:
 
 ```xml
@@ -61,8 +63,25 @@ Save as `~/Library/LaunchAgents/com.stonks.intel-sweep.plist`
 ./venv/bin/python -m app.intel report --notify</string>
   </array>
   <key>StartCalendarInterval</key>
-  <dict><key>Hour</key><integer>8</integer>
-        <key>Minute</key><integer>30</integer></dict>
+  <array>
+    <!-- weekdays only: weekend sweeps would stamp non-trading-day
+         partitions for no benefit -->
+    <dict><key>Weekday</key><integer>1</integer>
+          <key>Hour</key><integer>8</integer>
+          <key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>2</integer>
+          <key>Hour</key><integer>8</integer>
+          <key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>3</integer>
+          <key>Hour</key><integer>8</integer>
+          <key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>4</integer>
+          <key>Hour</key><integer>8</integer>
+          <key>Minute</key><integer>30</integer></dict>
+    <dict><key>Weekday</key><integer>5</integer>
+          <key>Hour</key><integer>8</integer>
+          <key>Minute</key><integer>30</integer></dict>
+  </array>
   <key>StandardOutPath</key>
   <string>/tmp/stonks-intel-sweep.log</string>
   <key>StandardErrorPath</key>
@@ -71,7 +90,8 @@ Save as `~/Library/LaunchAgents/com.stonks.intel-sweep.plist`
 </plist>
 ```
 
-Pause with `launchctl unload …`, resume with `launchctl load …`. Notifications
+Pause with `launchctl unload …`, resume with `launchctl load …`; run
+immediately with `launchctl start com.stonks.intel-sweep`. Notifications
 arrive via macOS Notification Center (`osascript`); logs land in `/tmp`.
 
 ## Data layout (all under Application Support/StockAdvisorBot/)
