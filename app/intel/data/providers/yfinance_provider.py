@@ -39,7 +39,8 @@ class YFinanceProvider(MarketDataProvider):
 
     def capabilities(self) -> Capability:
         return (Capability.DAILY_BARS | Capability.INTRADAY_BARS
-                | Capability.PROFILES | Capability.EARNINGS)
+                | Capability.PROFILES | Capability.EARNINGS
+                | Capability.OPTIONS_CHAIN)
 
     def fetch_bars(self, symbols: list[str], timeframe: Timeframe = Timeframe.DAILY,
                    period: str = HISTORY_PERIOD) -> dict[str, pd.DataFrame]:
@@ -155,3 +156,60 @@ class YFinanceProvider(MarketDataProvider):
             surprises.sort(key=lambda r: r["date"], reverse=True)
         return {"next_report": min(future).isoformat() if future else None,
                 "surprises": surprises}
+
+    #: Skip expiries closer than this — sub-week chains are gamma noise and
+    #: their IVs don't represent positioning.
+    MIN_CHAIN_DTE_DAYS = 7.0
+
+    def fetch_options_chain(self, symbol: str) -> dict | None:
+        """Chain SNAPSHOT for the nearest expiry >= MIN_CHAIN_DTE_DAYS out
+        (falls back to the last listed expiry if none qualify). None on any
+        failure or if the symbol lists no options — never fabricated."""
+        try:
+            ticker = yf.Ticker(symbol)
+            expiries = list(ticker.options or ())
+        except Exception:
+            log.debug("Options expiries fetch failed for %s", symbol,
+                      exc_info=True)
+            return None
+        if not expiries:
+            return None
+
+        now = pd.Timestamp.now()
+        chosen = None
+        chosen_dte = None
+        for expiry in expiries:
+            try:
+                dte = (pd.Timestamp(expiry) - now).total_seconds() / 86400.0
+            except (TypeError, ValueError):
+                continue
+            if dte >= self.MIN_CHAIN_DTE_DAYS:
+                chosen, chosen_dte = expiry, dte
+                break
+        if chosen is None:
+            return None
+
+        try:
+            chain = ticker.option_chain(chosen)
+        except Exception:
+            log.debug("Option chain fetch failed for %s %s", symbol, chosen,
+                      exc_info=True)
+            return None
+
+        def rows(frame) -> list[dict]:
+            if frame is None or getattr(frame, "empty", True):
+                return []
+            out = []
+            for record in frame.to_dict("records"):
+                out.append({
+                    "strike": num(record.get("strike")),
+                    "iv": num(record.get("impliedVolatility")),
+                    "oi": num(record.get("openInterest")),
+                    "bid": num(record.get("bid")),
+                    "ask": num(record.get("ask")),
+                    "volume": num(record.get("volume")),
+                })
+            return out
+
+        return {"expiry": str(chosen), "days_to_expiry": float(chosen_dte),
+                "calls": rows(chain.calls), "puts": rows(chain.puts)}

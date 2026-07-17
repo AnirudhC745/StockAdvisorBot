@@ -105,6 +105,20 @@ class MarketDataProvider:
         newest first]} — None on failure (retryable), never fabricated."""
         raise self._unsupported(Capability.EARNINGS, "earnings calendar/surprises")
 
+    # ---- insider -----------------------------------------------------------------
+
+    def fetch_insider(self, symbol: str, lookback_days: int = 90) -> dict | None:
+        """{"transactions": [{"date", "change", "price", "code", "name"},
+        newest first]} from insider FILINGS (not real-time flow)."""
+        raise self._unsupported(Capability.INSIDER, "insider transactions")
+
+    # ---- options -----------------------------------------------------------------
+
+    def fetch_options_chain(self, symbol: str) -> dict | None:
+        """{"expiry": iso, "days_to_expiry": float, "calls": [...], "puts":
+        [...]} for ONE near expiry — a chain SNAPSHOT, never order flow."""
+        raise self._unsupported(Capability.OPTIONS_CHAIN, "an options chain")
+
 
 class ProviderSet:
     """An ordered collection of providers, routed by capability. The union of

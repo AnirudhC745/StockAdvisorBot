@@ -167,8 +167,8 @@ def test_provider_set_routes_by_capability():
     assert Capability.NEWS in bundle.capabilities()
     assert bundle.for_capability(Capability.DAILY_BARS) is yahoo
     assert bundle.for_capability(Capability.NEWS) is finn
-    with pytest.raises(DataUnavailable, match="OPTIONS_CHAIN"):
-        bundle.for_capability(Capability.OPTIONS_CHAIN)
+    with pytest.raises(DataUnavailable, match="MACRO_SERIES"):
+        bundle.for_capability(Capability.MACRO_SERIES)
 
 
 def test_provider_registry_and_factory():
@@ -245,3 +245,106 @@ def test_earnings_capability_advertised_and_base_gated():
     assert Capability.EARNINGS in YFinanceProvider().capabilities()
     with pytest.raises(DataUnavailable, match="earnings"):
         MarketDataProvider().fetch_earnings("X")
+
+
+# ---- M11 additions: insider filings + options chains ----------------------------------
+
+def test_m11_capabilities_advertised_and_base_gated():
+    assert Capability.OPTIONS_CHAIN in YFinanceProvider().capabilities()
+    assert Capability.INSIDER in FinnhubProvider(api_key="k").capabilities()
+    assert Capability.INSIDER not in FinnhubProvider(api_key="").capabilities()
+    with pytest.raises(DataUnavailable, match="insider"):
+        MarketDataProvider().fetch_insider("X")
+    with pytest.raises(DataUnavailable, match="options"):
+        MarketDataProvider().fetch_options_chain("X")
+
+
+def test_finnhub_insider_normalizes_and_sorts(monkeypatch):
+    import app.news_data as news_data
+
+    raw = {"symbol": "X", "data": [
+        {"transactionDate": "2026-06-01", "change": 1000, "transactionPrice": 10.0,
+         "transactionCode": "P", "name": "CEO Jane"},
+        {"transactionDate": "2026-07-01", "change": -500, "transactionPrice": 12.0,
+         "transactionCode": "S", "name": "CFO Bob"},
+        {"transactionDate": "2026-05-01", "change": None,                # junk row dropped
+         "transactionCode": "P", "name": "Ghost"},
+        {"transactionDate": "2026-05-02", "change": 200, "transactionPrice": None,
+         "transactionCode": "A", "name": "Grant Guy"},                   # kept; engine filters codes
+    ]}
+    monkeypatch.setattr(news_data, "_get", lambda path, params: raw)
+
+    record = FinnhubProvider(api_key="k").fetch_insider("X")
+    dates = [t["date"] for t in record["transactions"]]
+    assert dates == sorted(dates, reverse=True), "newest first"
+    assert len(record["transactions"]) == 3                              # junk row dropped
+    first = record["transactions"][0]
+    assert first == {"date": "2026-07-01", "change": -500.0, "price": 12.0,
+                     "code": "S", "name": "CFO Bob"}
+
+
+def test_finnhub_insider_failure_is_none_quiet_is_empty(monkeypatch):
+    import app.news_data as news_data
+
+    monkeypatch.setattr(news_data, "_get", lambda path, params: None)
+    assert FinnhubProvider(api_key="k").fetch_insider("X") is None       # retryable
+
+    monkeypatch.setattr(news_data, "_get", lambda path, params: {"data": []})
+    assert FinnhubProvider(api_key="k").fetch_insider("X") == \
+        {"transactions": []}                                             # quiet IS data
+
+
+def _fake_chain_ticker(expiries, calls_frame, puts_frame):
+    class Chain:
+        calls = calls_frame
+        puts = puts_frame
+
+    class FakeTicker:
+        options = tuple(expiries)
+
+        def __init__(self, symbol): ...
+
+        def option_chain(self, expiry):
+            FakeTicker.chosen = expiry
+            return Chain()
+
+    return FakeTicker
+
+
+def test_yfinance_options_picks_first_expiry_past_min_dte(monkeypatch):
+    import app.intel.data.providers.yfinance_provider as mod
+
+    near = (pd.Timestamp.now() + pd.Timedelta(days=2)).date().isoformat()
+    good = (pd.Timestamp.now() + pd.Timedelta(days=10)).date().isoformat()
+    rows = pd.DataFrame({"strike": [100.0], "impliedVolatility": [0.3],
+                         "openInterest": [50], "bid": [1.0], "ask": [1.2],
+                         "volume": [10]})
+    fake = _fake_chain_ticker([near, good], rows, rows)
+    monkeypatch.setattr(mod.yf, "Ticker", fake)
+
+    record = YFinanceProvider().fetch_options_chain("X")
+    assert fake.chosen == good, "sub-week expiry must be skipped"
+    assert record["expiry"] == good
+    assert record["days_to_expiry"] >= YFinanceProvider.MIN_CHAIN_DTE_DAYS - 1
+    assert record["calls"][0] == {"strike": 100.0, "iv": 0.3, "oi": 50.0,
+                                  "bid": 1.0, "ask": 1.2, "volume": 10.0}
+
+
+def test_yfinance_options_no_listings_or_failure_is_none(monkeypatch):
+    import app.intel.data.providers.yfinance_provider as mod
+
+    class NoOptions:
+        options = ()
+        def __init__(self, symbol): ...
+
+    monkeypatch.setattr(mod.yf, "Ticker", NoOptions)
+    assert YFinanceProvider().fetch_options_chain("X") is None
+
+    class Exploding:
+        options = ("2099-01-01",)
+        def __init__(self, symbol): ...
+        def option_chain(self, expiry):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(mod.yf, "Ticker", Exploding)
+    assert YFinanceProvider().fetch_options_chain("X") is None
