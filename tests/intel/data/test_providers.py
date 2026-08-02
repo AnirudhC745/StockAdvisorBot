@@ -211,9 +211,14 @@ def test_yfinance_profile_growth_fields(monkeypatch):
 def test_yfinance_earnings_contract(monkeypatch):
     import app.intel.data.providers.yfinance_provider as mod
 
-    idx = pd.DatetimeIndex([pd.Timestamp("2026-08-01 16:00"),   # future
-                            pd.Timestamp("2026-07-01 16:00"),   # past, beat
-                            pd.Timestamp("2026-04-01 16:00")])  # past, miss
+    # Offsets from NOW, never hardcoded dates — the upcoming/reported split is
+    # decided against the wall clock, so a fixed date silently expires.
+    def at_16(offset_days):
+        return ((pd.Timestamp.now() + pd.Timedelta(days=offset_days)).normalize()
+                + pd.Timedelta(hours=16))
+
+    upcoming, beat, miss = at_16(30), at_16(-30), at_16(-120)
+    idx = pd.DatetimeIndex([upcoming, beat, miss])
     frame = pd.DataFrame({"EPS Estimate": [1.0, 1.0, 1.0],
                           "Reported EPS": [np.nan, 1.05, 0.9],
                           "Surprise(%)": [np.nan, 5.0, -10.0]}, index=idx)
@@ -225,8 +230,10 @@ def test_yfinance_earnings_contract(monkeypatch):
 
     monkeypatch.setattr(mod.yf, "Ticker", FakeTicker)
     record = YFinanceProvider().fetch_earnings("X")
-    assert record["next_report"].startswith("2026-08-01")
-    assert [r["surprise_pct"] for r in record["surprises"]] == [5.0, -10.0]  # newest first
+    assert record["next_report"] == upcoming.isoformat()
+    assert [r["date"] for r in record["surprises"]] == \
+        [beat.isoformat(), miss.isoformat()]                                # newest first
+    assert [r["surprise_pct"] for r in record["surprises"]] == [5.0, -10.0]
 
 
 def test_yfinance_earnings_failure_is_none(monkeypatch):
